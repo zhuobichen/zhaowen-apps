@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  轨迹：下层白色粗描边 + 上层橙红细线。
+  样张里最醒目的那条线。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 白描边 -->
+    <item>
+        <shape android:shape="rectangle">
+            <size android:width="4dp" android:height="2dp" />
+            <solid android:color="#FFFFFF" />
+        </shape>
+    </item>
+    <!-- 橙红轨迹 -->
+    <item android:top="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/topo_track" />
+        </shape>
+    </item>
+</layer-list>

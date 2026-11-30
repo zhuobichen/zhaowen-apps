@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 户外地形工具 Topo Outdoor · 共享样式 -->
+
+    <style name="Topo" />
+
+    <!-- 地形底：羊皮纸米 -->
+    <style name="Topo.MapSurface">
+        <item name="android:background">@color/topo_paper</item>
+    </style>
+
+    <!-- 漂浮面板：米白 + 16dp 圆角 + 轻阴影 -->
+    <style name="Topo.Panel" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@color/topo_panel</item>
+        <item name="cardCornerRadius">18dp</item>
+        <item name="cardElevation">8dp</item>
+        <item name="strokeWidth">0dp</item>
+    </style>
+
+    <!-- 地图上的小标签：米白胶囊（样张「桥云岭·1,184米」「图层」） -->
+    <style name="Topo.MapChip">
+        <item name="android:background">@drawable/bg_topo_chip</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:paddingTop">7dp</item>
+        <item name="android:paddingBottom">7dp</item>
+    </style>
+
+    <!-- 深色地名标签（样张「山脊垭口 960m」） -->
+    <style name="Topo.MapLabel">
+        <item name="android:background">@drawable/bg_topo_label</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingEnd">12dp</item>
+        <item name="android:paddingTop">8dp</item>
+        <item name="android:paddingBottom">8dp</item>
+    </style>
+
+    <!-- 大读数：窄体数字（Barlow Condensed 优先，降级到系统窄体） -->
+    <style name="Topo.MetricValue">
+        <item name="android:fontFamily">@font/barlow_condensed</item>
+        <item name="android:textSize">34sp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:includeFontPadding">false</item>
+    </style>
+
+    <style name="Topo.MetricUnit">
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:includeFontPadding">false</item>
+    </style>
+
+    <!-- 分区标题：附近·12条 / 徒步路线 -->
+    <style name="Topo.SectionKicker">
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:paddingStart">18dp</item>
+        <item name="android:paddingTop">16dp</item>
+    </style>
+
+    <style name="Topo.SectionTitle">
+        <item name="android:fontFamily">@font/barlow_condensed</item>
+        <item name="android:textSize">26sp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:paddingStart">18dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:includeFontPadding">false</item>
+    </style>
+
+    <!-- 列表卡：米白 -->
+    <style name="Topo.ListCard" parent="Widget.Material3.CardView.Elevated">
+        <item name="cardBackgroundColor">@color/topo_panel</item>
+        <item name="cardCornerRadius">16dp</item>
+        <item name="cardElevation">3dp</item>
+        <item name="strokeWidth">0dp</item>
+    </style>
+
+    <!-- 难度色标胶囊 -->
+    <style name="Topo.Difficulty">
+        <item name="android:textSize">11sp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:paddingStart">10dp</item>
+        <item name="android:paddingEnd">10dp</item>
+        <item name="android:paddingTop">3dp</item>
+        <item name="android:paddingBottom">3dp</item>
+    </style>
+
+    <!-- 面板里的主按钮：地形橙红 -->
+    <style name="Topo.PrimaryButton" parent="Widget.Material3.Button">
+        <item name="backgroundTint">@color/topo_track</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:minHeight">48dp</item>
+    </style>
+</resources>

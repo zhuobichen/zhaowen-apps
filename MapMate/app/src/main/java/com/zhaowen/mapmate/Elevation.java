@@ -33,6 +33,11 @@ public class Elevation {
         void onResult(int ascent, int minEle, int maxEle);
     }
 
+    /** 带海拔剖面的回调：多一个逐点海拔数组 */
+    public interface ProfileCallback extends Callback {
+        void onProfile(List<Double> elevations);
+    }
+
     /** 沿路线每 200 米取一个点，最多 100 个 */
     public static void ascent(List<LatLng> pts, Callback cb) {
         if (pts == null || pts.size() < 2) { cb.onResult(-1, 0, 0); return; }
@@ -52,6 +57,7 @@ public class Elevation {
 
         new Thread(() -> {
             int ascent = -1, min = 0, max = 0;
+            List<Double> profile = null;
             try {
                 StringBuilder sb = new StringBuilder();
                 for (int i = 0; i < samples.size(); i++) {
@@ -71,12 +77,16 @@ public class Elevation {
                         double gain = 0;
                         min = (int) prev;
                         max = (int) prev;
-                        for (int i = 1; i < arr.length(); i++) {
+                        profile = new ArrayList<>();
+                        for (int i = 0; i < arr.length(); i++) {
                             double e = arr.getJSONObject(i).optDouble("elevation", prev);
+                            profile.add(e);
                             if (e > max) max = (int) e;
                             if (e < min) min = (int) e;
-                            double d = e - prev;
-                            if (d > 3) gain += d;   // 过滤噪声
+                            if (i > 0) {
+                                double d = e - prev;
+                                if (d > 3) gain += d;   // 过滤噪声
+                            }
                             prev = e;
                         }
                         ascent = (int) Math.round(gain);
@@ -87,7 +97,13 @@ public class Elevation {
                 Log.w(TAG, "ascent failed: " + t.getMessage());
             }
             final int a = ascent, lo = min, hi = max;
-            main.post(() -> cb.onResult(a, lo, hi));
+            final List<Double> prof = profile;
+            main.post(() -> {
+                cb.onResult(a, lo, hi);
+                if (cb instanceof ProfileCallback && prof != null) {
+                    ((ProfileCallback) cb).onProfile(prof);
+                }
+            });
         }, "elevation").start();
     }
 }

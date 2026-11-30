@@ -73,6 +73,10 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity imple
     private String plate = "";
     private RideTracker rideTracker;
     private TextView rideHud;
+    private TextView topoDistance;
+    private TextView topoAscent;
+    private TextView topoTime;
+    private ElevationProfileView elevationProfile;
     private SensorManager sensorManager;
     private android.location.LocationListener locListener;
     private boolean locStarted = false;
@@ -132,6 +136,10 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity imple
         routeInfo = findViewById(R.id.routeInfo);
         altBar = findViewById(R.id.altBar);
         rideHud = findViewById(R.id.rideHud);
+        topoDistance = findViewById(R.id.topoDistance);
+        topoAscent = findViewById(R.id.topoAscent);
+        topoTime = findViewById(R.id.topoTime);
+        elevationProfile = findViewById(R.id.elevationProfile);
         guidance = new Guidance();
 
         memory = new MemoryStore(this);
@@ -168,10 +176,14 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity imple
         aMap.setOnMapLoadedListener(() -> {
             View loading = findViewById(R.id.mapLoading);
             if (loading != null) loading.setVisibility(View.GONE);
+            View backdrop = findViewById(R.id.topoBackdrop);
+            if (backdrop != null) backdrop.setVisibility(View.GONE);
         });
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
             View loading = findViewById(R.id.mapLoading);
             if (loading != null) loading.setVisibility(View.GONE);
+            View backdrop = findViewById(R.id.topoBackdrop);
+            if (backdrop != null) backdrop.setVisibility(View.GONE);
         }, 15000);
 
         int nightMask = getResources().getConfiguration().uiMode
@@ -952,13 +964,40 @@ public class MainActivity extends androidx.appcompat.app.AppCompatActivity imple
     }
 
     private void updateRideHud() {
-        if (rideHud == null) return;
-        if (!rideTracker.isRiding()) { rideHud.setVisibility(View.GONE); return; }
+        if (!rideTracker.isRiding()) {
+            if (rideHud != null) rideHud.setVisibility(View.GONE);
+            if (elevationProfile != null) elevationProfile.setVisibility(View.GONE);
+            return;
+        }
         long sec = rideTracker.movingSeconds();
         String clock = String.format("%d:%02d", sec / 60, sec % 60);
-        rideHud.setText(String.format("%.1f km/h%n%.2f km · %s%n均速 %.1f km/h",
-                rideTracker.currentKmh(), rideTracker.meters() / 1000, clock, rideTracker.avgKmh()));
-        rideHud.setVisibility(View.VISIBLE);
+        if (rideHud != null) {
+            rideHud.setText(String.format("%.1f km/h%n%.2f km · %s%n均速 %.1f km/h",
+                    rideTracker.currentKmh(), rideTracker.meters() / 1000, clock, rideTracker.avgKmh()));
+            rideHud.setVisibility(View.VISIBLE);
+        }
+        // Topo 面板：三个大读数
+        if (topoDistance != null) topoDistance.setText(String.format("%.2f", rideTracker.meters() / 1000));
+        if (topoTime != null) topoTime.setText(clock);
+        if (topoAscent != null) {
+            RideTracker.Ride cur = rideTracker.stats();
+            int asc = cur != null ? cur.ascent : -1;
+            topoAscent.setText(asc >= 0 ? "+" + asc : "+0");
+        }
+        // 骑行中异步算一次剖面（带白色描边的橙红面积图）
+        if (elevationProfile != null && rideTracker.stats() != null && rideTracker.stats().points.size() >= 2) {
+            Elevation.ascent(rideTracker.stats().points, new Elevation.ProfileCallback() {
+                @Override public void onResult(int ascent, int minEle, int maxEle) {
+                    if (topoAscent != null && ascent >= 0) topoAscent.setText("+" + ascent);
+                }
+                @Override public void onProfile(java.util.List<Double> elevations) {
+                    if (elevationProfile != null) {
+                        elevationProfile.setValues(elevations);
+                        elevationProfile.setVisibility(View.VISIBLE);
+                    }
+                }
+            });
+        }
     }
 
     private void sayRide(String text) {
