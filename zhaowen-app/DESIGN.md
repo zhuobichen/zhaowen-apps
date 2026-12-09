@@ -402,7 +402,9 @@ UI 行高 1.5；阅读行高 **1.75**；阅读行宽 **68ch（约 720px）居中
 
 **推荐 B + A 混合**：热路径（sessions/messages/search/fav/sns/insights/daily-index/wiki）走 facade；长尾（report/annual-report/sync/skill/plugin/导出细节参数）走 CLI `--json`。facade 未覆盖又无 `--json` 的命令，v1 不做进 UI（列进 backlog，不硬做）。
 
-### 6.4 上游 weflow-cli 的最小改动清单（单独 PR，先于 app M1）
+### 6.4 上游 weflow-cli 的最小改动清单（文档交维护者过目，不提 issue/PR）
+
+> 流程（2026-12-09 定）：**不提 issue、不提 PR**。下面清单已扩写为独立文档 [upstream-facade-request.md](docs/upstream-facade-request.md)，由你转给 weflow-cli 维护者过目；做不做、怎么做由维护者按仓库规矩定。若否决，app 退方案 A（全走 CLI `--json`），不阻塞评审与施工。
 
 1. `package.json` 加 `exports`：`"."`（createEngine facade）、`"./contracts"`（weflow-v1 类型与 zod schema）。**不改任何现有行为**。
 2. 新增 `src/engineFacade.ts`：`createEngine({ dataRoot?, python? })` 返回受控服务面（chat/contact/search/favorites/sns/insights/dailyIndex/wiki/config/privacy/capabilities），内部就是现有 services 的薄组装；**不暴露取密钥/进程内存类能力**。
@@ -542,7 +544,7 @@ CI 内容：build + unit + contract 对照 + token 守卫（组件禁写死色�
 | | 内容 | 验收标准 |
 | --- | --- | --- |
 | M0 | 本设计评审通过；建本地仓库骨架 | 你点头；仓库目录与本文 §7 一致 |
-| M1 | 上游 facade PR + 外壳骨架 + 首启向导 + 健康页 | 干净 Win 机器不碰终端走完 setup→init→check 看到会话；多账号必选；失败步给 nextSteps |
+| M1 | 上游 facade（维护者按文档落地；未落地则先走方案 A）+ 外壳骨架 + 首启向导 + 健康页 | 干净 Win 机器不碰终端走完 setup→init→check 看到会话；多账号必选；失败步给 nextSteps |
 | M2 | 会话三栏 + 统一搜索 + 导出中心 | 1 万条会话滚动 60fps；跳日期/会话内搜可用；导出 HTML 与 CLI 同契约；job 取消真杀进程树；关重开 interrupted 可重试 |
 | M3 | 问答 + 日报阅读 | 证据 chip 点回原消息并 flash；BUSY/TIMEOUT/quota 三态 UI 语义正确；日报阅读页排版过 §4 验收（行宽/行高/进度/高亮） |
 | M4 | 洞察 + 知识库图谱 + 收藏·朋友圈 + 年报页 | 洞察数字与 CLI 同数据一致；5 万页图谱经缓存可用；sns 媒体落地走 job 且带 confidence 展示（引擎的 `~`/low 语义不美化） |
@@ -564,7 +566,7 @@ CI 内容：build + unit + contract 对照 + token 守卫（组件禁写死色�
 | Electron 体积/杀软误报 | portable zip 备选；签名证书是钱的问题，列开放问题 |
 | 大数据性能 | §6.11；M2/M4 有实测验收线 |
 | daemon 单飞与超时语义 | UI 照 429/504 原样画，不假装可取消 |
-| 上游 facade 引入公共 API 面 | 单独 PR + DECISIONS + 契约测试；facade 薄、不泄敏感能力 |
+| 上游 facade 引入公共 API 面 | 维护者按文档落地 + DECISIONS + 契约测试；facade 薄、不泄敏感能力 |
 
 ### 开放问题（等你拍板）
 
@@ -572,7 +574,7 @@ CI 内容：build + unit + contract 对照 + token 守卫（组件禁写死色�
 2. **审美方向**：A 暖纸档案室（推荐）/ B 原生精修 / C 暗色仪器？
 3. **仓库归属**：已定（2026-12-09）——`zhuobichen/zhaowen-apps` 内独立目录 `zhaowen-app/`，PUBLIC。**许可证仍待定**：MIT？
 4. **平台顺序**：Windows 优先、mac/Linux 分期（引擎 macOS 读库已有真机路径但密钥受限）——确认？
-5. **上游 facade PR**：允许给 weflow-cli 加 exports + facade（§6.4）？这是 B 方案前提。
+5. **上游 facade**：流程已定（2026-12-09）——不提 issue/PR，文档由你转维护者过目（[upstream-facade-request.md](docs/upstream-facade-request.md)）；**维护者是否同意改动**仍待回音。否决则退方案 A。
 6. **更新与签名**：自动更新检查要不要？代码签名证书买不买（影响 SmartScreen 观感）？
 7. **吉祥物**：app 内 companion 默认开？全局悬浮球默认关（可选开）——确认？
 8. **v1 范围**：P0/P1 进 v1（S0-S6+S10+S11），P2（洞察/知识库/收藏朋友圈/年报）进 v1.1——还是全塞 v1？
