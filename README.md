@@ -32,7 +32,7 @@ APK 在 [Releases](https://github.com/zhuobichen/zhaowen-apps/releases) 页面�
 ## 结构
 
 ```
-AndroidApps/
+zhaowen-apps/
 ├── MapMate/                  # 会说话的手机地图
 │   ├── app/                  # 应用模块
 │   ├── docs/                 # 截图
