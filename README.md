@@ -1,6 +1,6 @@
-# Android Apps
+# App 与软件
 
-我的安卓应用开发仓库。每个 App 一个子目录，各自独立构建。
+自用的 App 与桌面软件合集。每个作品一个子目录，各自独立构建——不限平台，Android、桌面、Web 都可以放这里。目前是两个 Android App。
 
 | App | 说明 | 技术栈 | 状态 |
 |---|---|---|---|
@@ -9,7 +9,7 @@
 
 ## 下载
 
-APK 在 [Releases](https://github.com/zhuobichen/AndroidApps/releases) 页面。
+APK 在 [Releases](https://github.com/zhuobichen/zhaowen-apps/releases) 页面。
 
 > **卷灵只装 APK 不能用**：真正读题、解题都在你自己的电脑上跑，手机只是遥控器。
 > 电脑端需要 Node.js + DSH + supervisor 插件 + 桥接服务（含常驻 CUDA OCR）。
