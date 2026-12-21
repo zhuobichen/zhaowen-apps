@@ -1,0 +1,7 @@
+# 下载中的临时文件
+files/*.part
+
+# OS
+Thumbs.db
+.DS_Store
+desktop.ini

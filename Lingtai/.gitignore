@@ -1,0 +1,27 @@
+# 数据与配置 (含 API Key, 不提交)
+/data/
+/books/
+
+# 内置书库的电子书文件（开放获取，体积大，不进仓库；用 library/scripts/fetch-free-books.sh 拉）
+/library/files/
+
+# 构建产物（exe 走 GitHub Releases，不进仓库）
+/dist/
+/build/
+/.pyinstaller-cache/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Node (if any future deps)
+node_modules/
