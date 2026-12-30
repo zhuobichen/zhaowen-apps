@@ -225,11 +225,8 @@ public class SessionDetailActivity extends AppCompatActivity {
         if (sig.toString().equals(lastSignature)) return;
         lastSignature = sig.toString();
 
-        boolean wasAtBottom = true;
         View child = scroll.getChildAt(0);
-        if (child != null) {
-            wasAtBottom = child.getBottom() - scroll.getScrollY() - scroll.getHeight() < dp(180);
-        }
+        final boolean wasAtBottom = child == null || child.getBottom() - scroll.getScrollY() - scroll.getHeight() < dp(180);
         messageList.removeAllViews();
         if (moreOlder) {
             MaterialButton olderBtn = new MaterialButton(this);
