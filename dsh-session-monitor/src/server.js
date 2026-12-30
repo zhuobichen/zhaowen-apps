@@ -14,7 +14,9 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { emptySnapshot } from './monitor.js'
+import { codexHome } from './codex.js'
+import { readHistory } from './history.js'
+import { createSender } from './send.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const APP_DIR = path.resolve(__dirname, '..')
@@ -112,6 +114,18 @@ let worker = null
 let sessionsRoot = null
 let lastSnapshot = null
 const sseClients = new Set()
+let sender = null
+
+function getSender() {
+  if (!sender) {
+    sender = createSender({
+      appDataDir: appDataDir(),
+      dshHome: process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+      codexHome: codexHome(),
+    })
+  }
+  return sender
+}
 
 function broadcastSnapshot() {
   if (lastSnapshot === null) return
@@ -132,14 +146,9 @@ function startScanner() {
     old.terminate().catch(() => {})
   }
   sessionsRoot = findSessionsRoot()
-  if (!sessionsRoot) {
-    lastSnapshot = emptySnapshot(null, 'NO_ROOT')
-    broadcastSnapshot()
-    return
-  }
   lastSnapshot = null
   const current = new Worker(new URL('./worker.js', import.meta.url), {
-    workerData: { sessionsRoot, pollMs: POLL_MS },
+    workerData: { sessionsRoot, codexRoot: codexHome(), pollMs: POLL_MS },
     execArgv: [],
   })
   worker = current
@@ -376,7 +385,10 @@ export function createHttpServer(token, version = '0.0.0') {
             loading: false,
             serverTime: Date.now(),
             updatedAt: snap.updatedAt,
+            codexRoot: snap.codexRoot || codexHome(),
+            sources: snap.sources || null,
             running: (snap.running || []).map((item) => ({
+              source: item.source || 'dsh',
               sessionId: item.sessionId,
               title: item.title,
               workspace: item.workspace,
@@ -385,6 +397,7 @@ export function createHttpServer(token, version = '0.0.0') {
               quietMs: item.quietMs,
             })),
             completed: (snap.completed || []).slice(0, 60).map((item) => ({
+              source: item.source || 'dsh',
               sessionId: item.sessionId,
               title: item.title,
               workspace: item.workspace,
@@ -395,6 +408,47 @@ export function createHttpServer(token, version = '0.0.0') {
             })),
           }
       sendJson(res, 200, compact)
+      return
+    }
+    // 手机端：只读历史对话（server 明确过滤掉工具调用/结果与推理内容）
+    if (method === 'GET' && url.pathname === '/api/mobile/history') {
+      const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
+      const sessionId = url.searchParams.get('sessionId') || ''
+      const limit = url.searchParams.get('limit') || '60'
+      let result
+      try {
+        result = readHistory({
+          source,
+          sessionsRoot,
+          codexRoot: lastSnapshot?.codexRoot || codexHome(),
+          sessionId,
+          limit,
+        })
+      } catch (error) {
+        result = { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }
+      }
+      sendJson(res, 200, result)
+      return
+    }
+    // 手机端：给对应会话发消息（仅文本；投递回执 ≠ 模型已回复）
+    if (method === 'POST' && url.pathname === '/api/mobile/send') {
+      const body = await readJsonBody(req)
+      const source = body && body.source === 'codex' ? 'codex' : (body && body.source === 'dsh' ? 'dsh' : '')
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+      const text = typeof body?.text === 'string' ? body.text : ''
+      const known = [...(lastSnapshot?.running || []), ...(lastSnapshot?.completed || [])]
+        .find((item) => (item.source || 'dsh') === source && item.sessionId === sessionId)
+      let result
+      try {
+        result = await getSender().send({ source, sessionId, text, cwd: known?.cwd })
+      } catch (error) {
+        result = { ok: false, code: 'SEND_FAILED', error: error && error.message ? error.message : String(error) }
+      }
+      if (!result.ok && result.code === 'INVALID_SESSION_ID' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{5,160}$/.test(sessionId)) {
+        sendJson(res, 400, result)
+        return
+      }
+      sendJson(res, result.ok ? 200 : result.code === 'SESSION_BUSY' ? 409 : 400, result)
       return
     }
     if (method === 'GET' && url.pathname === '/api/events') {

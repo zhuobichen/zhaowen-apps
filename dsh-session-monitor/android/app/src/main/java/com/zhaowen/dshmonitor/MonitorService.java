@@ -155,6 +155,7 @@ public class MonitorService extends Service {
             JSONArray run = new JSONArray();
             for (DshApi.Item it : snap.running) {
                 JSONObject o = new JSONObject();
+                o.put("source", it.source);
                 o.put("sessionId", it.sessionId);
                 o.put("title", it.title);
                 o.put("workspace", it.workspace);
@@ -166,6 +167,7 @@ public class MonitorService extends Service {
             JSONArray done = new JSONArray();
             for (DshApi.Item it : snap.completed) {
                 JSONObject o = new JSONObject();
+                o.put("source", it.source);
                 o.put("sessionId", it.sessionId);
                 o.put("title", it.title);
                 o.put("workspace", it.workspace);
@@ -210,7 +212,8 @@ public class MonitorService extends Service {
     }
 
     private void notifyCompleted(DshApi.Item it) {
-        String title = DshApi.kindLabel(it.reason) + " · " + it.title;
+        String sourceTag = "codex".equals(it.source) ? "[Codex] " : "";
+        String title = sourceTag + DshApi.kindLabel(it.reason) + " · " + it.title;
         StringBuilder body = new StringBuilder();
         if (it.workspace != null && !it.workspace.isEmpty()) body.append(it.workspace);
         if (it.hasDuration) {

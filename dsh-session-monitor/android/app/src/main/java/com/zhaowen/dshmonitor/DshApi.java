@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -17,6 +18,7 @@ import java.util.List;
 public class DshApi {
 
     public static class Item {
+        public String source = "dsh";
         public String sessionId = "";
         public String title = "";
         public String workspace = "";
@@ -41,6 +43,28 @@ public class DshApi {
         public boolean ok;
         public Snapshot snapshot;
         public String error = "";
+    }
+
+    public static class HistoryMessage {
+        public String role = "";
+        public String text = "";
+        public long at;
+        public String id = "";
+    }
+
+    public static class HistoryResult {
+        public boolean ok;
+        public String error = "";
+        public String code = "";
+        public String title = "";
+        public final List<HistoryMessage> messages = new ArrayList<>();
+    }
+
+    public static class SendResult {
+        public boolean ok;
+        public boolean accepted;
+        public String error = "";
+        public String code = "";
     }
 
     public static Result fetch(List<String> servers, String token) {
@@ -89,6 +113,7 @@ public class DshApi {
             for (int i = 0; i < run.length(); i++) {
                 JSONObject o = run.getJSONObject(i);
                 Item it = new Item();
+                it.source = o.optString("source", "dsh");
                 it.sessionId = o.optString("sessionId", "");
                 it.title = o.optString("title", "未命名会话");
                 it.workspace = o.optString("workspace", "");
@@ -103,6 +128,7 @@ public class DshApi {
             for (int i = 0; i < done.length(); i++) {
                 JSONObject o = done.getJSONObject(i);
                 Item it = new Item();
+                it.source = o.optString("source", "dsh");
                 it.sessionId = o.optString("sessionId", "");
                 it.title = o.optString("title", "未命名会话");
                 it.workspace = o.optString("workspace", "");
@@ -116,6 +142,121 @@ public class DshApi {
             }
         }
         return snap;
+    }
+
+    public static HistoryResult fetchHistory(List<String> servers, String token, String source, String sessionId, int limit) {
+        HistoryResult result = new HistoryResult();
+        if (servers == null || servers.isEmpty()) {
+            result.error = "未配置电脑地址";
+            return result;
+        }
+        String lastError = "连不上电脑";
+        for (String base : servers) {
+            HttpURLConnection c = null;
+            try {
+                String q = "/api/mobile/history?source=" + URLEncoder.encode(source == null ? "dsh" : source, "UTF-8")
+                        + "&sessionId=" + URLEncoder.encode(sessionId == null ? "" : sessionId, "UTF-8")
+                        + "&limit=" + limit;
+                c = (HttpURLConnection) new URL(base + q).openConnection();
+                c.setConnectTimeout(3000);
+                c.setReadTimeout(12000);
+                c.setRequestMethod("GET");
+                c.setRequestProperty("Authorization", "Bearer " + token);
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    lastError = "HTTP " + code + " · " + base;
+                    continue;
+                }
+                JSONObject obj = new JSONObject(readAll(c.getInputStream()));
+                result.ok = obj.optBoolean("ok", false);
+                result.code = obj.optString("code", "");
+                result.error = obj.optString("error", "");
+                result.title = obj.optString("title", "");
+                JSONArray arr = obj.optJSONArray("messages");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.getJSONObject(i);
+                        HistoryMessage m = new HistoryMessage();
+                        m.role = o.optString("role", "");
+                        m.text = o.optString("text", "");
+                        m.at = o.optLong("at", 0);
+                        m.id = o.optString("id", "");
+                        if (!m.text.isEmpty() && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
+                    }
+                }
+                return result;
+            } catch (Exception e) {
+                String msg = e.getMessage();
+                lastError = (msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg) + " · " + base;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        result.error = lastError;
+        return result;
+    }
+
+    public static SendResult send(List<String> servers, String token, String source, String sessionId, String text) {
+        SendResult result = new SendResult();
+        if (servers == null || servers.isEmpty()) {
+            result.error = "未配置电脑地址";
+            return result;
+        }
+        String lastError = "连不上电脑";
+        for (String base : servers) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(base + "/api/mobile/send").openConnection();
+                c.setConnectTimeout(4000);
+                c.setReadTimeout(15000);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setRequestProperty("Authorization", "Bearer " + token);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                JSONObject payload = new JSONObject();
+                payload.put("source", source == null ? "dsh" : source);
+                payload.put("sessionId", sessionId == null ? "" : sessionId);
+                payload.put("text", text == null ? "" : text);
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                c.setFixedLengthStreamingMode(bytes.length);
+                try (java.io.OutputStream out = c.getOutputStream()) {
+                    out.write(bytes);
+                }
+                int code = c.getResponseCode();
+                InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                String body = stream == null ? "" : readAll(stream);
+                if (code >= 200 && code < 300) {
+                    JSONObject obj = new JSONObject(body);
+                    result.ok = obj.optBoolean("ok", false);
+                    result.accepted = obj.optBoolean("accepted", false);
+                    result.error = obj.optString("error", "");
+                    result.code = obj.optString("code", "");
+                    if (result.ok) return result;
+                    lastError = result.error.isEmpty() ? "发送失败" : result.error;
+                    continue;
+                }
+                // 4xx/409 is a real refusal from the target computer; do not
+                // retry against a second address and risk duplicate delivery.
+                if (code == 400 || code == 401 || code == 409) {
+                    try {
+                        JSONObject obj = new JSONObject(body);
+                        result.error = obj.optString("error", "发送失败");
+                        result.code = obj.optString("code", "");
+                    } catch (Exception ignored) {
+                        result.error = "发送失败（HTTP " + code + "）";
+                    }
+                    return result;
+                }
+                lastError = "HTTP " + code + " · " + base;
+            } catch (Exception e) {
+                String msg = e.getMessage();
+                lastError = (msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg) + " · " + base;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        result.error = lastError;
+        return result;
     }
 
     private static String readAll(InputStream in) throws Exception {
@@ -135,7 +276,13 @@ public class DshApi {
     }
 
     public static String completionKey(Item item) {
-        return item.sessionId + "|" + item.endedAt + "|" + item.reason;
+        // Keep the pre-Codex key shape for DSH so an app upgrade does not
+        // re-notify every already-seen DSH completion once.
+        return ("codex".equals(item.source) ? "codex|" : "") + item.sessionId + "|" + item.endedAt + "|" + item.reason;
+    }
+
+    public static String sourceLabel(String source) {
+        return "codex".equals(source) ? "Codex" : "DSH";
     }
 
     public static String formatDuration(long ms) {

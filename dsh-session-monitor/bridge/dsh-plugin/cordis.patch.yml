@@ -1,0 +1,5 @@
+# dsh-session-monitor-bridge：仅提供一个 127.0.0.1 的本地发送接口。
+- insert:
+    - id: session-monitor-bridge
+      name: '@zhuobichen/dsh-session-monitor-bridge'
+      config: {}

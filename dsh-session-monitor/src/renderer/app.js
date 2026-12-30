@@ -124,6 +124,7 @@ function buildRunningRow(item) {
   body.appendChild(title)
 
   const meta = el('div', 'row-meta')
+  if (item.source === 'codex') meta.appendChild(el('span', 'chip', 'Codex'))
   if (item.workspace) {
     const ws = el('span', 'workspace', item.workspace)
     ws.title = item.cwd || item.workspace
@@ -160,6 +161,7 @@ function buildDoneRow(item) {
   body.appendChild(title)
 
   const meta = el('div', 'row-meta')
+  if (item.source === 'codex') meta.appendChild(el('span', 'chip', 'Codex'))
   if (item.workspace) {
     const ws = el('span', 'workspace', item.workspace)
     ws.title = item.cwd || item.workspace

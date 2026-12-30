@@ -1,12 +1,13 @@
-# DSH 会话监视器
+# DSH / Codex 会话监视器
 
-> 只读观察 DeepSeek Harness（DSH）的会话状态：**哪些在运行、哪些刚刚完成；会话结束时弹一条桌面通知**。
-> 不发送消息、不操控会话、不读聊天正文、不联网。
+> 观察 **DeepSeek Harness（DSH）和 Codex** 的会话状态：**哪些在运行、哪些刚刚完成；会话结束时弹一条通知**。
+> 状态观察保持只读；手机端可以按需查看**纯文字历史对话**，并向指定会话发送文本消息。工具调用、工具结果、推理过程和系统注入内容不会进入手机历史接口。
 
 ## 做什么
 
-- **运行中**：列出当前所有还没结束的 DSH 顶层会话，显示标题、工作区、已运行时长、最后活动时间；长时间没有新事件会标注「较久无新动静」（不会误报完成）。
-- **最近完成**：列出最近 12 小时内结束的会话，显示完成原因（完成 / 已中止 / 被中断 / 出错）、用时、距离现在多久。
+- **运行中**：列出当前所有还没结束的 DSH 顶层会话和 Codex 会话，显示来源、标题、工作区、已运行时长、最后活动时间；长时间没有新事件会标注「较久无新动静」（不会误报完成）。
+- **最近完成**：列出最近 12 小时内结束的 DSH / Codex 会话，显示完成原因（完成 / 已中止 / 被中断 / 出错）、用时、距离现在多久。
+- **手机端**：点开任一运行中或最近完成会话，可以看到只含“用户与助手文字”的历史，并在底部输入框发送消息给这个会话。
 - **桌面通知**：会话结束的瞬间弹一条系统通知，标题会写明「会话完成 · <会话标题>」，正文是工作区与用时。
 - **只读**：不提供给会话发消息的能力，也不写任何会话文件。
 
@@ -22,7 +23,10 @@
 
 ## 它是怎么知道状态和完成事件的
 
-数据源只有一个：`<DSH_HOME>/sessions/<工作区>/session-*/session.v4.jsonl.zstd`。
+数据源：
+
+- DSH：`<DSH_HOME>/sessions/<工作区>/session-*/session.v4.jsonl.zstd`（只监视顶层会话，子代理不展示也不通知）。
+- Codex：`$CODEX_HOME/sessions/<Y>/<M>/<D>/rollout-*.jsonl` 与 `$CODEX_HOME/archived_sessions/rollout-*.jsonl`（`CODEX_HOME` 默认 `~/.codex`）。状态取自 `event_msg` 的 `task_started` / `task_complete` / `turn_aborted` / `error`。
 
 - 日志是按 append 写出的 zstd 帧序列。首次对每个最近 48 小时有改动的会话做整段解压，之后**只解压上次字节偏移之后的新帧**；半帧未写完时跳过、下一轮重试。
 - 状态判定只用显式标记，不猜正文：
@@ -30,6 +34,34 @@
   - **完成** = 出现新的 `turn/end`，原样读取 `reason.kind`（`completed` / `aborted` / `interrupted` / `error`）
   - 标题取最后的 `session/title`，工作区取 header 里的 `cwd`，用时 = `turn/end.time - turn/start.time`
 - **子代理会话**（`header.delegationDepth > 0`）不展示、不通知，避免被内部委派刷屏。
+- **Codex 历史**只读取 `response_item` 中 role 为 user / assistant 的 message 文本块；`function_call`、`function_call_output`、`reasoning`、developer/system 消息全部跳过。
+
+## 手机端：历史与发送
+
+手机端不再只能看状态：
+
+- `GET /api/mobile/history?source=dsh|codex&sessionId=<id>&limit=60`：只返回最近 N 条**用户/助手文字**。DSH 侧只接受 `user/message`（`source.kind` 为 `user` 或旧格式无 source）与 `assistant/message` 中 `type=text` 的块；技能/时间/审批等注入上下文、工具调用与工具结果、推理块、图片/文件块都在电脑端过滤。Codex 侧同理，跳过工具调用与输出、reasoning、developer/system 消息。
+- `POST /api/mobile/send`：body `{ "source": "dsh|codex", "sessionId": "<id>", "text": "..." }`，只接受非空纯文本（最多 16000 字）。返回 `{ok, accepted}` 只代表“会话接受了消息”，不代表模型已经回答；失败不自动重试。
+- 历史上限 60 条、单条文本截断到 20000 字；Codex 历史只读最近 64MB，DSH 历史优先从最后几个压缩帧向前解析，避免为了看最后一屏解压整份大日志。
+- 对同一会话有发送中的请求时返回 `SESSION_BUSY`，避免手机重复点击造成重复投递。
+
+### DSH 发送：本地桥插件（推荐）
+
+DSH 的会话控制器只存在于正在运行的宿主进程里。为了让手机消息真正进入 Web 中正在运行的同一会话，需要一次性安装随 App 提供的桥插件（在装 DSH 的电脑上执行）：
+
+```powershell
+dsh plugin --profile web add "<dsh-session-monitor目录>\bridge\dsh-plugin"
+```
+
+然后重启 DSH。插件只监听 `127.0.0.1` 的随机端口，把端口和访问令牌写入 `$DSH_HOME\monitor-bridge.json`，并在收到带 Bearer 令牌的 `/send` 时调用 `sessionController.prompt(mode: 'queue')`——消息会进入目标会话的收件箱（运行中会话在下一个输入边界读取，空闲会话会被唤醒续跑），不会另开新会话。
+
+未安装桥插件时，监视器会退回 `dsh --profile headless --session-id <id> --approval-policy never -` 续接**同一个持久会话**。这条兜底要求目标会话当前没有被 DSH Web 持有写锁；若会话正在 Web 里运行，可能被拒绝，并明确返回错误。能装桥插件就装。
+
+### Codex 发送
+
+Codex 使用官方 CLI：后台运行 `codex exec resume --all <session-id> -`，消息通过 stdin 传入（不拼命令行，避免注入），并把子进程工作目录设为会话的 cwd。官方 CLI 会续接同一个 rollout 会话并写回日志。要求电脑上已安装并登录 Codex CLI；若桌面版正在独占操作同一会话，CLI 可能拒绝，错误会原样返回给手机。
+
+> 发送属于可选能力：桌面端仍只展示状态，不会主动给任何会话发消息。
 - **启动基线**：启动前就已存在的完成事件不会补发通知（只进「最近完成」列表）；启动之后才结束的才弹通知。如果应用启动期间某个新会话很快跑完、第一次扫描时已经结束，只要结束时间晚于启动时间也会补一条。
 - 扫描在工作线程里跑；大日志首次解析需要几秒，窗口先显示「正在读取会话…」，不卡界面。
 
@@ -57,12 +89,16 @@
 ```
 src/
   monitor.js        纯 Node 扫描/解析层（可单测，不依赖浏览器/服务）
+  codex.js          Codex rollout 扫描与纯文字提取
+  history.js        DSH / Codex 历史对话读取（只输出用户与助手文字）
+  send.js           手机发送适配（DSH 本地桥 / headless 兜底 / Codex resume）
   worker.js         工作线程：定期 scan 并把快照/完成事件发回主线程
   server.js         本地 HTTP 服务：静态页、/api/snapshot、/api/events (SSE)、配置/通知/选择目录
   launcher.js       启动器：起服务 + 用 Edge/Chrome --app 开窗（已有实例则直接开窗）
   renderer/         index.html / style.css / app.js（无框架，暖纸配色 + 深色自适应）
 assets/             应用图标（scripts/make-icons.py 生成）
-test/monitor.test.js  7 条扫描逻辑单测（合成日志）
+test/                monitor.test.js（DSH 扫描）/ history.test.js（历史过滤与 Codex）/ send.test.js（发送适配），共 14 条单测
+bridge/dsh-plugin/  DSH 本地发送桥（可选安装，127.0.0.1 + Bearer）
 启动.vbs / 启动.cmd   双击启动入口
 ```
 
@@ -87,7 +123,10 @@ python scripts/make-icons.py   # 重新生成图标（需要 Pillow）
 ## 已知局限
 
 - 仅按 Windows 验证（目录选择框、开机启动用到了 PowerShell/启动文件夹）；其它平台未做适配。
-- 首次启动要完整解压最近 48 小时改动过的日志（本机约 7 秒，几百 MB 级会话），之后增量读取很快。
+- **Codex 监视依赖 rollout JSONL 日志**（`$CODEX_HOME/sessions` / `archived_sessions`）。若本机 Codex 版本/配置只写其他存储（例如 SQLite history）或日志文件尚未落盘，监视器会把它当作无会话而不是猜状态；此时需确认 Codex 的 session rollout 落盘正常。
+- **DSH 发送桥需要安装并重启 DSH 才生效**；不装时只能走 headless 兜底，目标会话被 Web 占用时会失败。
+- 手机历史只显示文字对话；工具调用、工具结果、推理、图片/文件和系统注入内容不提供查看。历史条数与单条长度有上限（60 条 / 20000 字）。
+- 首次启动要读取最近 48 小时改动过的日志：大日志先只解压尾部若干帧推断当前状态，明显更快；本机多会话全量首轮仍可能需要几秒到几十秒，之后增量读取很快。
 - 会话目录被整体移动/删除后，会退回自动探测，必要时在设置里重新选择。
 - 应用窗口关掉后后台服务继续跑，电脑端网页通知自然不再弹；手机端不受影响（见下）。
 
@@ -108,3 +147,5 @@ gradle :app:assembleDebug
 ```
 
 手机连不上电脑时：在电脑上**右键 `允许防火墙.cmd` → 以管理员身份运行**一次（放行 TCP 47810）。
+
+手机点开列表里的任一运行中或最近完成会话进入详情页：顶部返回、中间是仅文字的对话气泡、底部可输入并发送。详情页每 4 秒刷新一次；工具调用、思考过程、系统上下文不会出现。

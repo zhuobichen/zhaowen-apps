@@ -1,0 +1,176 @@
+/**
+ * DSH 会话监视器发送桥（Host 插件，无界面）。
+ *
+ * 为什么需要它：DSH 的会话控制器只存在于正在运行的 web/宿主进程里。
+ * 从手机发消息必须进入这个进程调用 sessionController.prompt(queue)，
+ * 而不是由外部进程另开一个会话或直接改会话日志。
+ *
+ * 安全边界：
+ *   - 只绑定 127.0.0.1，端口自动选择；
+ *   - 每个请求都要 Authorization: Bearer <token>；
+ *   - token 与端口写入 $DSH_HOME/monitor-bridge.json（仅本机读取）；
+ *   - 只接受 "发一条文本消息" 这一种操作，不提供会话删除/读取文件等能力。
+ */
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+
+export const name = 'dsh-session-monitor-bridge'
+export const inject = ['sessionController']
+
+const MAX_BODY = 32 * 1024
+const MAX_TEXT = 16000
+
+function stateDir() {
+  return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'plugins', 'dsh-session-monitor-bridge')
+}
+
+function stateFile() {
+  return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'monitor-bridge.json')
+}
+
+function loadOrCreateToken(config) {
+  if (typeof config.token === 'string' && config.token.length >= 16) return config.token
+  const file = stateFile()
+  try {
+    const old = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (old && typeof old.token === 'string' && old.token.length >= 16) return old.token
+  } catch {
+    /* new token */
+  }
+  return randomBytes(24).toString('hex')
+}
+
+function sendJson(res, status, body) {
+  if (res.writableEnded) return
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store',
+  })
+  res.end(text)
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > MAX_BODY) {
+        reject(Object.assign(new Error('请求体过大'), { code: 'BODY_TOO_LARGE' }))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+      } catch {
+        reject(Object.assign(new Error('请求体不是合法 JSON'), { code: 'BAD_JSON' }))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a || ''))
+  const right = Buffer.from(String(b || ''))
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+export function createBridgeHandler(ctx, token) {
+  return async (req, res) => {
+    const method = String(req.method || 'GET').toUpperCase()
+    if (method === 'GET' && req.url === '/health') {
+      sendJson(res, 200, { ok: true, service: 'dsh-session-monitor-bridge' })
+      return
+    }
+    if (method !== 'POST' || req.url !== '/send') {
+      sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: '没有这个路由' })
+      return
+    }
+    const header = String(req.headers.authorization || '')
+    const expected = `Bearer ${token}`
+    if (!safeEqual(header, expected)) {
+      sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: '令牌不正确' })
+      return
+    }
+    let body
+    try {
+      body = await readBody(req)
+    } catch (error) {
+      sendJson(res, 400, { ok: false, code: error.code || 'BAD_REQUEST', error: error.message })
+      return
+    }
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    const text = typeof body.text === 'string' ? body.text.trim() : ''
+    if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId)) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '会话 ID 格式不正确' })
+      return
+    }
+    if (!text) {
+      sendJson(res, 400, { ok: false, code: 'EMPTY_TEXT', error: '消息不能为空' })
+      return
+    }
+    if (text.length > MAX_TEXT) {
+      sendJson(res, 400, { ok: false, code: 'TEXT_TOO_LONG', error: `消息过长（最多 ${MAX_TEXT} 字）` })
+      return
+    }
+    const requestId = randomUUID()
+    try {
+      await ctx.sessionController.prompt(
+        { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] },
+        AbortSignal.timeout(30000),
+      )
+      sendJson(res, 200, { ok: true, accepted: true, sessionId, messageId: requestId })
+    } catch (error) {
+      sendJson(res, 400, {
+        ok: false,
+        code: error && error.code ? error.code : 'PROMPT_FAILED',
+        error: error && error.message ? error.message : String(error),
+      })
+    }
+  }
+}
+
+export function apply(ctx, config = {}) {
+  const token = loadOrCreateToken(config || {})
+  const handler = createBridgeHandler(ctx, token)
+  const server = http.createServer((req, res) => {
+    Promise.resolve(handler(req, res)).catch((error) => {
+      sendJson(res, 500, { ok: false, code: 'INTERNAL_ERROR', error: error && error.message ? error.message : String(error) })
+    })
+  })
+  server.keepAliveTimeout = 5000
+  const listen = new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(Number.isInteger(config?.port) ? config.port : 0, '127.0.0.1', () => resolve(server.address()))
+  })
+  listen.then((address) => {
+    try {
+      fs.mkdirSync(stateDir(), { recursive: true })
+      fs.writeFileSync(stateFile(), JSON.stringify({ port: address.port, token, pid: process.pid, startedAt: Date.now() }, null, 2), { mode: 0o600 })
+    } catch (error) {
+      ctx.logger?.warn?.('session-monitor-bridge: 写入本地发现文件失败：' + (error && error.message ? error.message : String(error)))
+    }
+  }).catch((error) => {
+    ctx.logger?.warn?.('session-monitor-bridge: 启动本地接口失败：' + (error && error.message ? error.message : String(error)))
+  })
+
+  const cleanup = () => {
+    try { server.close() } catch { /* ignore */ }
+    try {
+      const current = JSON.parse(fs.readFileSync(stateFile(), 'utf8'))
+      if (current && current.token === token) fs.rmSync(stateFile(), { force: true })
+    } catch { /* ignore */ }
+  }
+  if (typeof ctx.effect === 'function') ctx.effect(() => cleanup)
+  else if (typeof ctx.on === 'function') ctx.on('dispose', cleanup)
+  return cleanup
+}

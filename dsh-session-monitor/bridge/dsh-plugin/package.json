@@ -1,0 +1,23 @@
+{
+  "name": "@zhuobichen/dsh-session-monitor-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH 会话监视器的本地发送桥：仅监听 127.0.0.1，用 Bearer 令牌把手机消息以 queue 模式送进指定 DSH 会话。",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

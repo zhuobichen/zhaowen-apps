@@ -229,16 +229,23 @@ public class MainActivity extends AppCompatActivity {
         TextView side = row.findViewById(R.id.side);
         glyph.setText("●");
         glyph.setTextColor(getColor(R.color.accent));
-        title.setText(o.optString("title", "未命名会话"));
+        String source = o.optString("source", "dsh");
+        String sessionId = o.optString("sessionId", "");
+        String sessionTitle = o.optString("title", "未命名会话");
+        title.setText(sessionTitle);
 
-        String workspace = o.optString("workspace", "");
+        final String workspace = o.optString("workspace", "");
         long since = o.optLong("runningSince", 0);
         long lastActivity = o.optLong("lastActivityAt", 0);
         Runnable ticker = () -> {
             long now = System.currentTimeMillis();
             side.setText(DshApi.formatClock(now - since));
             StringBuilder sb = new StringBuilder();
-            if (!workspace.isEmpty()) sb.append(workspace);
+            if ("codex".equals(source)) sb.append("Codex");
+            if (!workspace.isEmpty()) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(workspace);
+            }
             if (lastActivity > 0) {
                 if (sb.length() > 0) sb.append(" · ");
                 sb.append("最后活动 ").append(DshApi.formatRelative(lastActivity, now));
@@ -251,6 +258,7 @@ public class MainActivity extends AppCompatActivity {
         };
         ticker.run();
         tickers.add(ticker);
+        row.setOnClickListener(v -> openSession(source, sessionId, sessionTitle, workspace));
         listRunning.addView(row);
     }
 
@@ -274,10 +282,13 @@ public class MainActivity extends AppCompatActivity {
             glyph.setText("•");
             glyph.setTextColor(getColor(R.color.ink3));
         }
-        title.setText(o.optString("title", "未命名会话"));
+        String source = o.optString("source", "dsh");
+        String sessionId = o.optString("sessionId", "");
+        String sessionTitle = o.optString("title", "未命名会话");
+        title.setText(sessionTitle);
         side.setText("");
 
-        String workspace = o.optString("workspace", "");
+        final String workspace = o.optString("workspace", "");
         long endedAt = o.optLong("endedAt", 0);
         boolean hasDuration = o.has("durationMs") && !o.isNull("durationMs");
         long duration = o.optLong("durationMs", 0);
@@ -285,6 +296,7 @@ public class MainActivity extends AppCompatActivity {
         Runnable ticker = () -> {
             long now = System.currentTimeMillis();
             StringBuilder sb = new StringBuilder();
+            if ("codex".equals(source)) sb.append("Codex").append(" · ");
             if (!workspace.isEmpty()) sb.append(workspace).append(" · ");
             sb.append(DshApi.formatRelative(endedAt, now)).append("完成");
             if (hasDuration) sb.append(" · 用时 ").append(DshApi.formatDuration(duration));
@@ -293,7 +305,18 @@ public class MainActivity extends AppCompatActivity {
         };
         ticker.run();
         tickers.add(ticker);
+        row.setOnClickListener(v -> openSession(source, sessionId, sessionTitle, workspace));
         listDone.addView(row);
+    }
+
+    private void openSession(String source, String sessionId, String title, String workspace) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        Intent intent = new Intent(this, SessionDetailActivity.class);
+        intent.putExtra(SessionDetailActivity.EXTRA_SOURCE, source);
+        intent.putExtra(SessionDetailActivity.EXTRA_SESSION_ID, sessionId);
+        intent.putExtra(SessionDetailActivity.EXTRA_TITLE, title);
+        intent.putExtra(SessionDetailActivity.EXTRA_WORKSPACE, workspace);
+        startActivity(intent);
     }
 
     private void openBatterySettings() {
