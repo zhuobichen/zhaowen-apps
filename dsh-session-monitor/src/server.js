@@ -21,7 +21,6 @@ const APP_DIR = path.resolve(__dirname, '..')
 const RENDERER_DIR = path.join(__dirname, 'renderer')
 const POLL_MS = 1500
 export const DEFAULT_PORT = Number(process.env.DSH_MONITOR_PORT) || 47810
-const IDLE_EXIT_MS = 20_000
 
 /* ---------------- 应用目录与配置 ---------------- */
 
@@ -113,9 +112,6 @@ let worker = null
 let sessionsRoot = null
 let lastSnapshot = null
 const sseClients = new Set()
-let everHadClient = false
-let idleTimer = null
-let neverConnectedTimer = null
 
 function broadcastSnapshot() {
   if (lastSnapshot === null) return
@@ -339,14 +335,10 @@ export function createHttpServer(token, version = '0.0.0') {
     const method = String(req.method || 'GET').toUpperCase()
     const cookies = parseCookies(req.headers.cookie)
     const queryToken = url.searchParams.get('t') || ''
-    const authed = queryToken === token || cookies.dsm_token === token
+    const authHeader = String(req.headers.authorization || '')
+    const authed = queryToken === token || cookies.dsm_token === token || authHeader === `Bearer ${token}`
 
     if (!authed) {
-      if (url.pathname === '/' && queryToken) {
-        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
-        res.end('unauthorized')
-        return
-      }
       res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
       res.end('unauthorized')
       return
@@ -374,6 +366,37 @@ export function createHttpServer(token, version = '0.0.0') {
       sendJson(res, 200, lastSnapshot)
       return
     }
+    // 手机 App 用的精简快照：不带本机路径 cwd，只保留展示与通知需要的字段
+    if (method === 'GET' && url.pathname === '/api/mobile/snapshot') {
+      const snap = lastSnapshot
+      const compact = snap === null
+        ? { ok: true, loading: true, serverTime: Date.now(), running: [], completed: [] }
+        : {
+            ok: true,
+            loading: false,
+            serverTime: Date.now(),
+            updatedAt: snap.updatedAt,
+            running: (snap.running || []).map((item) => ({
+              sessionId: item.sessionId,
+              title: item.title,
+              workspace: item.workspace,
+              runningSince: item.runningSince,
+              lastActivityAt: item.lastActivityAt,
+              quietMs: item.quietMs,
+            })),
+            completed: (snap.completed || []).slice(0, 60).map((item) => ({
+              sessionId: item.sessionId,
+              title: item.title,
+              workspace: item.workspace,
+              endedAt: item.endedAt,
+              durationMs: item.durationMs,
+              reason: item.reason,
+              turn: item.turn,
+            })),
+          }
+      sendJson(res, 200, compact)
+      return
+    }
     if (method === 'GET' && url.pathname === '/api/events') {
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
@@ -383,15 +406,6 @@ export function createHttpServer(token, version = '0.0.0') {
       })
       res.write(': connected\n\n')
       sseClients.add(res)
-      everHadClient = true
-      if (neverConnectedTimer) {
-        clearTimeout(neverConnectedTimer)
-        neverConnectedTimer = null
-      }
-      if (idleTimer) {
-        clearTimeout(idleTimer)
-        idleTimer = null
-      }
       if (lastSnapshot !== null) {
         res.write(`event: snapshot\ndata: ${JSON.stringify(lastSnapshot)}\n\n`)
       }
@@ -405,7 +419,6 @@ export function createHttpServer(token, version = '0.0.0') {
       req.on('close', () => {
         clearInterval(heartbeat)
         sseClients.delete(res)
-        maybeScheduleIdleExit()
       })
       return
     }
@@ -426,11 +439,26 @@ export function createHttpServer(token, version = '0.0.0') {
       return
     }
     if (method === 'GET' && url.pathname === '/api/prefs') {
+      const address = server.address()
+      const port = address && typeof address === 'object' ? address.port : DEFAULT_PORT
+      const urls = []
+      try {
+        for (const list of Object.values(os.networkInterfaces())) {
+          for (const entry of list || []) {
+            if (entry.family === 'IPv4' && !entry.internal) urls.push(`http://${entry.address}:${port}`)
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      // Tailscale 地址排前面（手机在外网也能连）
+      urls.sort((a, b) => Number(b.includes('://100.')) - Number(a.includes('://100.')))
       sendJson(res, 200, {
         openAtLogin: isAutostartEnabled(),
         version,
         sessionsRoot,
-        port: server.address() && typeof server.address() === 'object' ? server.address().port : DEFAULT_PORT,
+        port,
+        pairing: { token, urls },
       })
       return
     }
@@ -467,14 +495,6 @@ function serveFile(res, file) {
   })
 }
 
-function maybeScheduleIdleExit() {
-  if (!everHadClient || sseClients.size > 0) return
-  if (idleTimer) clearTimeout(idleTimer)
-  idleTimer = setTimeout(() => {
-    if (sseClients.size === 0) shutdown(0)
-  }, IDLE_EXIT_MS)
-}
-
 function shutdown(code) {
   try {
     if (worker) worker.terminate()
@@ -506,11 +526,19 @@ export async function startServer({ port = DEFAULT_PORT, version = '0.0.0' } = {
   } catch {
     /* 保持原环境 */
   }
-  const token = crypto.randomBytes(16).toString('hex')
+  const config = loadConfig()
+  // 稳定令牌：手机 App 配对用，保存在 .data/config.json（不进仓库）
+  let token = typeof config.apiToken === 'string' && config.apiToken.length >= 16 ? config.apiToken : ''
+  if (!token) {
+    token = crypto.randomBytes(16).toString('hex')
+    saveConfig({ apiToken: token })
+  }
+  // 绑定全部网卡，手机才能通过局域网 / Tailscale 连进来（仍要令牌）
+  const bindHost = typeof config.bindHost === 'string' && config.bindHost ? config.bindHost : '0.0.0.0'
   const server = createHttpServer(token, version)
   await new Promise((resolve, reject) => {
     server.once('error', reject)
-    server.listen(port, '127.0.0.1', () => resolve())
+    server.listen(port, bindHost, () => resolve())
   })
   const actualPort = server.address().port
   try {
@@ -520,10 +548,6 @@ export async function startServer({ port = DEFAULT_PORT, version = '0.0.0' } = {
     console.error('[endpoint] write failed:', error && error.message)
   }
   startScanner()
-  // 兜底：3 分钟内没有任何页面连上（浏览器没打开）就退出，不留孤儿进程
-  neverConnectedTimer = setTimeout(() => {
-    if (!everHadClient) shutdown(0)
-  }, 180_000)
   const url = `http://127.0.0.1:${actualPort}/?t=${token}`
   return { url, port: actualPort, token, server }
 }

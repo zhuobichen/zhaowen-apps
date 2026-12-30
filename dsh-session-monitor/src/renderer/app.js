@@ -410,6 +410,12 @@ async function boot() {
     const prefs = await api.getPrefs()
     $('chk-login').checked = Boolean(prefs && prefs.openAtLogin)
     $('app-version').textContent = prefs && prefs.version ? `v${prefs.version}` : ''
+    if (prefs && prefs.pairing) {
+      const lines = []
+      lines.push(prefs.pairing.urls.length ? prefs.pairing.urls.join(' 或 ') : '（没有可用的局域网地址）')
+      lines.push(`令牌 ${prefs.pairing.token}`)
+      $('pairing-info').textContent = lines.join('\n')
+    }
   } catch {
     /* 偏好读取失败不影响主功能 */
   }

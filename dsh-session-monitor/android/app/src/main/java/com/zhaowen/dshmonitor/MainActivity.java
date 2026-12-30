@@ -1,0 +1,388 @@
+package com.zhaowen.dshmonitor;
+
+import android.Manifest;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputType;
+import android.util.TypedValue;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.widget.SwitchCompat;
+import androidx.core.content.ContextCompat;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+
+public class MainActivity extends AppCompatActivity {
+    private Prefs prefs;
+    private TextView pill, banner, countRunning, countDone, footInfo;
+    private LinearLayout listRunning, listDone;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final List<Runnable> tickers = new ArrayList<>();
+    private String renderedSignature = "";
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            for (Runnable r : tickers) {
+                try { r.run(); } catch (Exception ignored) { }
+            }
+            refreshHeader();
+            handler.postDelayed(this, 1000);
+        }
+    };
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+        prefs = new Prefs(this);
+        pill = findViewById(R.id.pill);
+        banner = findViewById(R.id.banner);
+        countRunning = findViewById(R.id.countRunning);
+        countDone = findViewById(R.id.countDone);
+        listRunning = findViewById(R.id.listRunning);
+        listDone = findViewById(R.id.listDone);
+        footInfo = findViewById(R.id.footInfo);
+        findViewById(R.id.btnSettings).setOnClickListener(v -> showSettings());
+        requestNotificationPermission();
+        ensureService();
+        handler.post(tick);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        ensureService();
+        renderedSignature = "";
+        renderSnapshot(true);
+        refreshHeader();
+    }
+
+    @Override protected void onDestroy() {
+        handler.removeCallbacks(tick);
+        super.onDestroy();
+    }
+
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);
+        }
+    }
+
+    private void ensureService() {
+        if (!prefs.monitorEnabled()) return;
+        try {
+            ContextCompat.startForegroundService(this, new Intent(this, MonitorService.class));
+        } catch (Exception ignored) {
+            /* 系统限制时退化为打开页面才刷新 */
+        }
+    }
+
+    private int dp(int v) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+    }
+
+    private static String hostOf(String url) {
+        if (url == null || url.isEmpty()) return "";
+        try { return new URL(url).getHost(); } catch (Exception e) { return url; }
+    }
+
+    private boolean isConnectedNow() {
+        long okAt = prefs.lastOkAt();
+        return okAt > 0 && System.currentTimeMillis() - okAt < 15000 && prefs.lastError().isEmpty();
+    }
+
+    private void refreshHeader() {
+        long now = System.currentTimeMillis();
+        String snapshot = prefs.lastSnapshot();
+        int runningCount = 0;
+        try {
+            if (!snapshot.isEmpty()) {
+                JSONObject root = new JSONObject(snapshot);
+                JSONArray run = root.optJSONArray("running");
+                if (run != null) runningCount = run.length();
+            }
+        } catch (Exception ignored) { }
+
+        boolean connected = isConnectedNow();
+        String error = prefs.lastError();
+        if (!error.isEmpty()) {
+            banner.setVisibility(View.VISIBLE);
+            banner.setText("连接不上电脑：" + error + "\n请确认电脑上的服务在运行、手机和电脑在同一 Wi-Fi 或都开着 Tailscale");
+        } else {
+            banner.setVisibility(View.GONE);
+        }
+
+        if (!connected) {
+            pill.setText(error.isEmpty() ? "连接中…" : "未连接");
+            pill.setBackgroundResource(R.drawable.bg_pill_idle);
+            pill.setTextColor(getColor(error.isEmpty() ? R.color.ink2 : R.color.warn));
+        } else if (runningCount > 0) {
+            pill.setText(runningCount + " 个运行中");
+            pill.setBackgroundResource(R.drawable.bg_pill_active);
+            pill.setTextColor(getColor(R.color.accentInk));
+        } else {
+            pill.setText("全部空闲");
+            pill.setBackgroundResource(R.drawable.bg_pill_idle);
+            pill.setTextColor(getColor(R.color.ink2));
+        }
+        String server = prefs.activeServer();
+        footInfo.setText(connected && !server.isEmpty()
+                ? "每 4 秒同步 · 只读 · 来自 " + hostOf(server)
+                : "每 4 秒同步 · 只读 · 不联网（只连你自己的电脑）");
+        renderSnapshot(false);
+    }
+
+    private void renderSnapshot(boolean force) {
+        String snapshot = prefs.lastSnapshot();
+        boolean connected = isConnectedNow();
+        String signature = snapshot + "|" + connected + "|" + prefs.lastError();
+        if (!force && signature.equals(renderedSignature)) return;
+        renderedSignature = signature;
+        tickers.clear();
+        listRunning.removeAllViews();
+        listDone.removeAllViews();
+
+        if (snapshot.isEmpty()) {
+            listRunning.addView(emptyText(connected ? "正在读取会话…" : "还没有连上电脑。先在设置里填好地址和令牌。"));
+            listDone.addView(emptyText("暂无最近完成的会话。"));
+            countRunning.setText("0");
+            countDone.setText("0");
+            return;
+        }
+
+        try {
+            JSONObject root = new JSONObject(snapshot);
+            JSONArray run = root.optJSONArray("running");
+            JSONArray done = root.optJSONArray("completed");
+            int rc = run == null ? 0 : run.length();
+            int dc = done == null ? 0 : done.length();
+            countRunning.setText(String.valueOf(rc));
+            countDone.setText(String.valueOf(dc));
+
+            if (rc == 0) {
+                listRunning.addView(emptyText("没有正在运行的会话。"));
+            } else {
+                for (int i = 0; i < rc; i++) {
+                    JSONObject o = run.getJSONObject(i);
+                    addRunningRow(o);
+                }
+            }
+            if (dc == 0) {
+                listDone.addView(emptyText("暂无最近完成的会话。"));
+            } else {
+                int limit = Math.min(dc, 40);
+                for (int i = 0; i < limit; i++) {
+                    JSONObject o = done.getJSONObject(i);
+                    addCompletedRow(o);
+                }
+            }
+        } catch (Exception e) {
+            listRunning.addView(emptyText("数据解析失败，等待下一次同步…"));
+        }
+    }
+
+    private TextView emptyText(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(getColor(R.color.ink3));
+        tv.setTextSize(13);
+        tv.setPadding(dp(14), dp(16), dp(14), dp(18));
+        return tv;
+    }
+
+    private TextView glyph(String ch, int colorRes) {
+        TextView tv = new TextView(this);
+        tv.setText(ch);
+        tv.setTextColor(getColor(colorRes));
+        tv.setTextSize(14);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, dp(1), 0, 0);
+        return tv;
+    }
+
+    private void addRunningRow(JSONObject o) {
+        View row = LayoutInflater.from(this).inflate(R.layout.item_session, listRunning, false);
+        TextView glyph = row.findViewById(R.id.glyph);
+        TextView title = row.findViewById(R.id.title);
+        TextView meta = row.findViewById(R.id.meta);
+        TextView side = row.findViewById(R.id.side);
+        glyph.setText("●");
+        glyph.setTextColor(getColor(R.color.accent));
+        title.setText(o.optString("title", "未命名会话"));
+
+        String workspace = o.optString("workspace", "");
+        long since = o.optLong("runningSince", 0);
+        long lastActivity = o.optLong("lastActivityAt", 0);
+        Runnable ticker = () -> {
+            long now = System.currentTimeMillis();
+            side.setText(DshApi.formatClock(now - since));
+            StringBuilder sb = new StringBuilder();
+            if (!workspace.isEmpty()) sb.append(workspace);
+            if (lastActivity > 0) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append("最后活动 ").append(DshApi.formatRelative(lastActivity, now));
+            }
+            if (lastActivity > 0 && now - lastActivity > 5 * 60 * 1000L) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append("较久无新动静");
+            }
+            meta.setText(sb.toString());
+        };
+        ticker.run();
+        tickers.add(ticker);
+        listRunning.addView(row);
+    }
+
+    private void addCompletedRow(JSONObject o) {
+        View row = LayoutInflater.from(this).inflate(R.layout.item_session, listDone, false);
+        TextView glyph = row.findViewById(R.id.glyph);
+        TextView title = row.findViewById(R.id.title);
+        TextView meta = row.findViewById(R.id.meta);
+        TextView side = row.findViewById(R.id.side);
+        String reason = o.optString("reason", "unknown");
+        if ("completed".equals(reason)) {
+            glyph.setText("✓");
+            glyph.setTextColor(getColor(R.color.ok));
+        } else if ("error".equals(reason)) {
+            glyph.setText("✕");
+            glyph.setTextColor(getColor(R.color.bad));
+        } else if ("aborted".equals(reason) || "interrupted".equals(reason)) {
+            glyph.setText("!");
+            glyph.setTextColor(getColor(R.color.warn));
+        } else {
+            glyph.setText("•");
+            glyph.setTextColor(getColor(R.color.ink3));
+        }
+        title.setText(o.optString("title", "未命名会话"));
+        side.setText("");
+
+        String workspace = o.optString("workspace", "");
+        long endedAt = o.optLong("endedAt", 0);
+        boolean hasDuration = o.has("durationMs") && !o.isNull("durationMs");
+        long duration = o.optLong("durationMs", 0);
+        String kindLabel = DshApi.kindLabel(reason);
+        Runnable ticker = () -> {
+            long now = System.currentTimeMillis();
+            StringBuilder sb = new StringBuilder();
+            if (!workspace.isEmpty()) sb.append(workspace).append(" · ");
+            sb.append(DshApi.formatRelative(endedAt, now)).append("完成");
+            if (hasDuration) sb.append(" · 用时 ").append(DshApi.formatDuration(duration));
+            if (!"completed".equals(reason)) sb.append(" · ").append(kindLabel);
+            meta.setText(sb.toString());
+        };
+        ticker.run();
+        tickers.add(ticker);
+        listDone.addView(row);
+    }
+
+    private void openBatterySettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "请到系统设置 → 电池 → 允许本应用后台运行", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private static String parseServersText(String raw) {
+        List<String> out = new ArrayList<>();
+        if (raw != null) {
+            for (String part : raw.split("[\\s,，]+")) {
+                String s = part.trim();
+                if (s.isEmpty()) continue;
+                while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+                if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
+                if (!out.contains(s)) out.add(s);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String s : out) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    private void showSettings() {
+        View view = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null);
+        EditText editServers = view.findViewById(R.id.editServers);
+        EditText editToken = view.findViewById(R.id.editToken);
+        SwitchCompat switchMonitor = view.findViewById(R.id.switchMonitor);
+        MaterialButton btnTest = view.findViewById(R.id.btnTest);
+        MaterialButton btnBattery = view.findViewById(R.id.btnBattery);
+        MaterialButton btnSave = view.findViewById(R.id.btnSave);
+        editServers.setText(prefs.serversRaw());
+        editToken.setText(prefs.token());
+        switchMonitor.setChecked(prefs.monitorEnabled());
+
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this).setView(view).create();
+
+        btnTest.setOnClickListener(v -> {
+            String servers = parseServersText(editServers.getText().toString());
+            String token = editToken.getText().toString().trim();
+            List<String> list = new ArrayList<>();
+            for (String s : servers.split("\n")) if (!s.isEmpty()) list.add(s);
+            btnTest.setEnabled(false);
+            btnTest.setText("测试中…");
+            new Thread(() -> {
+                DshApi.Result result = DshApi.fetch(list, token);
+                runOnUiThread(() -> {
+                    btnTest.setEnabled(true);
+                    btnTest.setText("测试连接");
+                    if (result.ok) {
+                        DshApi.Snapshot snap = result.snapshot;
+                        if (snap != null && snap.loading) {
+                            Toast.makeText(this, "连接成功 · 电脑正在读取会话", Toast.LENGTH_SHORT).show();
+                        } else if (snap != null) {
+                            Toast.makeText(this, "连接成功 · 运行中 " + snap.running.size() + " 个 · 来自 " + hostOf(snap.server), Toast.LENGTH_SHORT).show();
+                        }
+                    } else {
+                        Toast.makeText(this, "连接失败：" + result.error, Toast.LENGTH_LONG).show();
+                    }
+                });
+            }).start();
+        });
+
+        btnBattery.setOnClickListener(v -> openBatterySettings());
+
+        btnSave.setOnClickListener(v -> {
+            prefs.save(parseServersText(editServers.getText().toString()), editToken.getText().toString().trim());
+            boolean enabled = switchMonitor.isChecked();
+            prefs.setMonitorEnabled(enabled);
+            prefs.setBaselineReady(false);
+            if (enabled) ensureService();
+            else stopService(new Intent(this, MonitorService.class));
+            renderedSignature = "";
+            dialog.dismiss();
+            Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+            refreshHeader();
+        });
+
+        dialog.show();
+    }
+}

@@ -18,7 +18,7 @@
 - 或者命令行调试：`启动.cmd`。**零 npm 依赖，不需要 `npm install`**（只要 Node.js）。
 - 首次运行会自动探测会话目录：`<应用目录>/.data/config.json` → `%DSH_HOME%/sessions` → `~/.dsh/sessions` → `~/dsh/home/sessions` → 从应用目录向上查找 `dsh/home/sessions`；都没有时窗口里会有「选择 DSH 数据目录」按钮（也可以从设置里「更换」）。
 
-关闭窗口后页面断开连接，后台服务约 20 秒后自动退出，不留孤儿进程。
+关闭窗口后**后台服务继续运行**（手机 App 要随时来拉状态/收提醒）；要停掉服务运行 `停止.cmd`。后台服务监听 `0.0.0.0:47810`（局域网 + Tailscale 可达，接口都要令牌），令牌与配置保存在 `.data/config.json`（不进仓库）。
 
 ## 它是怎么知道状态和完成事件的
 
@@ -37,7 +37,7 @@
 
 - 通知由页面通过浏览器的 Notification API 弹出（Edge/Chrome 的 `--app` 窗口会转成 Windows 系统通知；与 DSH 的 done-toast / session-notify 插件同一机制）。首次使用需要在页面里允许一次通知权限：首次点击页面会弹授权，或到「设置 → 桌面通知 →「授权并测试」」。授权按浏览器 profile 记住；窗口最小化时仍会弹，关闭窗口即退出。
 - 界面使用 **Edge/Chrome `--app=<url>`** 的无地址栏窗口，profile 独立放在 `.data/browser-profile/`。
-  - 说明：没有用 Electron —— 本机的 Electron 43 运行时启动即崩溃（`0xc0000005`，试了 42 也如此），所以改用本机浏览器承载窗口 + Node 本地服务。窗口没有托盘图标，关闭窗口即退出应用。
+  - 说明：没有用 Electron —— 本机的 Electron 43 运行时启动即崩溃（`0xc0000005`，试了 42 也如此），所以改用本机浏览器承载窗口 + Node 本地服务。窗口没有托盘图标，关闭窗口只关界面，后台服务仍在跑（`停止.cmd` 停服务）。
 - 本地服务只绑 `127.0.0.1`，带每进程随机 token；`启动.vbs` 启动时把带 token 的 URL 交给浏览器，随后换成 HttpOnly Cookie。API 默认需要 token，避免本机其它页面顺手读到会话标题。
 - 设置（右下角齿轮）：更换/打开会话目录、发一条测试通知、开机启动（在 Windows「启动」文件夹写一个 `.vbs`，可在设置里关掉）。
 
@@ -89,4 +89,22 @@ python scripts/make-icons.py   # 重新生成图标（需要 Pillow）
 - 仅按 Windows 验证（目录选择框、开机启动用到了 PowerShell/启动文件夹）；其它平台未做适配。
 - 首次启动要完整解压最近 48 小时改动过的日志（本机约 7 秒，几百 MB 级会话），之后增量读取很快。
 - 会话目录被整体移动/删除后，会退回自动探测，必要时在设置里重新选择。
-- 应用窗口关掉后服务自动退出（约 20 秒宽限），期间没有通知；需要常驻请保持窗口打开（可最小化）。
+- 应用窗口关掉后后台服务继续跑，电脑端网页通知自然不再弹；手机端不受影响（见下）。
+
+## 手机端（Android App，`android/`）
+
+电脑端启动后，手机 App 通过局域网或 Tailscale 向电脑拉 `/api/mobile/snapshot`（Bearer 令牌，只读），在本地发通知：
+
+- 运行中 / 最近完成两个列表，暖纸配色，和电脑端同一套设计。
+- 发现新的 `turn/end` 就发 Android 通知（标题「会话完成 · <标题>」，正文工作区 + 用时）。
+- 前台服务常驻（通知栏显示「DSH 会话监视 · 运行中 N」），退到后台/锁屏也能收；支持开机自启；设置里可开电池优化白名单。
+- 设置里填电脑地址（每行一个，依次尝试，默认 LAN + Tailscale 两个）和令牌；首次可在电脑端「设置 → 手机 App 配对」看到。
+- **本地打包**：`android/local.defaults.properties`（已 gitignore，不进仓库）里放 `servers=` 与 `token=`，打包时会编进 APK 作为默认配对信息；没有这个文件则 APK 首次打开需手动填。
+
+```powershell
+# 构建（JDK 21 + Android SDK 35 + Gradle 8.9）
+gradle :app:assembleDebug
+# 产物：android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+手机连不上电脑时：在电脑上**右键 `允许防火墙.cmd` → 以管理员身份运行**一次（放行 TCP 47810）。

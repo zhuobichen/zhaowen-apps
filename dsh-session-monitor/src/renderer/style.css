@@ -570,6 +570,15 @@ main::-webkit-scrollbar-thumb {
   text-align: left;
 }
 
+.setting-value.mono.wrap {
+  white-space: pre-wrap;
+  overflow: visible;
+  direction: ltr;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 .setting-actions {
   display: flex;
   align-items: center;
