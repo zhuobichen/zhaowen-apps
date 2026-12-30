@@ -1,0 +1,13 @@
+{
+  "name": "dsh-session-monitor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "只读监视 DeepSeek Harness 会话状态：运行中 / 最近完成，完成时弹桌面通知。",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/launcher.js",
+    "test": "node --test test/monitor.test.js",
+    "icons": "python scripts/make-icons.py"
+  }
+}
