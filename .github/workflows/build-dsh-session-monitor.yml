@@ -28,6 +28,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Write personal pairing defaults (secret, not logged)
+        env:
+          DEFAULTS_B64: ${{ secrets.DSH_MONITOR_DEFAULTS }}
+        run: |
+          if [ -n "$DEFAULTS_B64" ]; then
+            echo "$DEFAULTS_B64" | base64 -d > local.defaults.properties
+          fi
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Show APK
