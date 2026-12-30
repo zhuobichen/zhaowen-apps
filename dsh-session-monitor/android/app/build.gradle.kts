@@ -25,8 +25,8 @@ android {
         applicationId = "com.zhaowen.dshmonitor"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
 
         buildConfigField("String", "DEFAULT_SERVERS", javaString(localDefaults.getProperty("servers")))
         buildConfigField("String", "DEFAULT_TOKEN", javaString(localDefaults.getProperty("token")))

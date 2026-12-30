@@ -9,6 +9,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { listSessionFiles, scanZstdFrames, LOG_FILE_NAME } from './monitor.js'
 import { codexDialogFromRecord, listCodexFiles } from './codex.js'
+import { DshMetadata, dshHomeFromSessionsRoot } from './dsh-meta.js'
 
 export const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 const DEFAULT_LIMIT = 60
@@ -121,13 +122,15 @@ export function dshDialogFromEvent(ev) {
     if (source && source.kind !== 'user') return null
     const text = dshTextFromBlocks(data.content ?? data.message?.content)
     if (!text) return null
-    return { role: 'user', text: text.slice(0, MAX_MESSAGE_CHARS), at, id: `dsh:${ev.seq ?? ''}` }
+    return { role: 'user', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}` }
   }
   if (ev.type === 'assistant/message') {
+    // 被替换/压缩的 assistant 表面消息不属于当前 WebUI 对话
+    if (ev.surfaceOp !== undefined && ev.surfaceOp !== 'append') return null
     const message = data.message && typeof data.message === 'object' ? data.message : data
     const text = dshTextFromBlocks(message.content)
     if (!text) return null
-    return { role: 'assistant', text: text.slice(0, MAX_MESSAGE_CHARS), at, id: `dsh:${ev.seq ?? ''}` }
+    return { role: 'assistant', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}` }
   }
   return null
 }
@@ -137,7 +140,7 @@ export function dshDialogFromEvent(ev) {
  * Frames are inspected newest-first, so older tool-heavy frames need not be
  * decompressed once enough dialog has been collected.
  */
-export function readDshDialog(file, { limit = DEFAULT_LIMIT, maxBytes = MAX_HISTORY_BYTES } = {}) {
+export function readDshDialog(file, { limit = DEFAULT_LIMIT, maxBytes = MAX_HISTORY_BYTES, beforeSeq = null } = {}) {
   limit = clampLimit(limit)
   const st = fs.statSync(file)
   if (st.size > maxBytes) return { messages: [], truncated: true, title: '', total: 0 }
@@ -145,9 +148,17 @@ export function readDshDialog(file, { limit = DEFAULT_LIMIT, maxBytes = MAX_HIST
   const { frames } = scanZstdFrames(buf)
   if (frames.length === 0) return { messages: [], truncated: false, title: '', total: 0 }
   let title = ''
-  // Header (first frame) carries cwd/id; title lives in event frames.
-  let collected = []
-  for (let i = frames.length - 1; i >= 0 && collected.length < limit; i--) {
+  let cwd = ''
+  try {
+    const header = JSON.parse(decodeFrame(buf.subarray(frames[0].start, frames[0].end)).trim())
+    if (typeof header.cwd === 'string') cwd = header.cwd
+  } catch {
+    /* header unreadable: title/workspace can still come from cache */
+  }
+  const cutoff = Number.isFinite(Number(beforeSeq)) && beforeSeq !== null && beforeSeq !== '' ? Number(beforeSeq) : Infinity
+  let hasMore = false
+  const collected = []
+  outer: for (let i = frames.length - 1; i >= 0; i--) {
     const frame = frames[i]
     let text
     try {
@@ -165,29 +176,50 @@ export function readDshDialog(file, { limit = DEFAULT_LIMIT, maxBytes = MAX_HIST
         /* ignore malformed line */
       }
     }
-    for (let j = events.length - 1; j >= 0 && collected.length < limit; j--) {
+    for (let j = events.length - 1; j >= 0; j--) {
       const ev = events[j]
       if (!title && ev.type === 'session/title' && typeof ev.data?.title === 'string') title = ev.data.title.trim()
       const msg = dshDialogFromEvent(ev)
-      if (msg) collected.push(msg)
+      if (!msg) continue
+      if (msg.seq === null || msg.seq >= cutoff) continue
+      if (collected.length >= limit) {
+        hasMore = true
+        break outer
+      }
+      collected.push(msg)
     }
   }
   collected.reverse()
-  return { messages: collected, truncated: false, title, total: collected.length }
+  return { messages: collected, hasMore, truncated: false, title, cwd, total: collected.length, oldestSeq: collected.length ? collected[0].seq : null }
 }
 
-export function readDshHistory({ sessionsRoot, sessionId, limit } = {}) {
+export function readDshHistory({ sessionsRoot, sessionId, limit, before } = {}) {
   const found = findDshSessionFile(sessionsRoot, sessionId)
   if (!found) return { ok: false, code: 'SESSION_NOT_FOUND', error: 'DSH 会话不存在或目录不可读' }
   try {
-    const result = readDshDialog(found.file, { limit })
-    return { ok: true, source: 'dsh', sessionId, messages: result.messages, title: result.title || '', total: result.total, truncated: result.truncated }
+    const result = readDshDialog(found.file, { limit, beforeSeq: before })
+    const metadata = new DshMetadata({ dshHome: dshHomeFromSessionsRoot(sessionsRoot) })
+    metadata.refresh()
+    const title = metadata.titleOf(sessionId, result.title || '')
+    const workspace = metadata.workspaceOf(sessionId, result.cwd || '')
+    return {
+      ok: true,
+      source: 'dsh',
+      sessionId,
+      messages: result.messages,
+      title,
+      workspace,
+      total: result.total,
+      hasMore: result.hasMore,
+      oldestSeq: result.oldestSeq,
+      truncated: result.truncated,
+    }
   } catch (error) {
     return { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }
   }
 }
 
-export function readCodexHistory({ codexRoot, sessionId, limit } = {}) {
+export function readCodexHistory({ codexRoot, sessionId, limit, before } = {}) {
   const file = findCodexFile(codexRoot, sessionId)
   if (!file) return { ok: false, code: 'SESSION_NOT_FOUND', error: 'Codex 会话不存在或尚未落盘' }
   try {
@@ -212,8 +244,10 @@ export function readCodexHistory({ codexRoot, sessionId, limit } = {}) {
     }
     const messages = []
     let title = ''
+    let lineNo = 0
     for (const raw of text.split('\n')) {
       if (!raw.trim()) continue
+      lineNo++
       let record
       try {
         record = JSON.parse(raw)
@@ -226,17 +260,20 @@ export function readCodexHistory({ codexRoot, sessionId, limit } = {}) {
       const msg = codexDialogFromRecord(record)
       if (msg) {
         if (!title && msg.role === 'user') title = msg.text.replace(/\s+/g, ' ').slice(0, 60)
-        messages.push({ role: msg.role, text: msg.text.slice(0, MAX_MESSAGE_CHARS), at: msg.at, id: 'codex:' + (msg.lineId || messages.length) })
+        messages.push({ role: msg.role, text: msg.text.slice(0, MAX_MESSAGE_CHARS), at: msg.at, seq: lineNo, id: 'codex:' + lineNo })
       }
     }
-    return { ok: true, source: 'codex', sessionId, messages: messages.slice(-clampLimit(limit)), title, total: messages.length, truncated: start > 0 }
+    const cutoff = Number.isFinite(Number(before)) && before !== null && before !== '' ? Number(before) : Infinity
+    const candidates = messages.filter((m) => m.seq < cutoff)
+    const bounded = candidates.slice(-clampLimit(limit))
+    return { ok: true, source: 'codex', sessionId, messages: bounded, title, workspace: '', total: messages.length, hasMore: candidates.length > bounded.length, oldestSeq: bounded.length ? bounded[0].seq : null, truncated: start > 0 }
   } catch (error) {
     return { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }
   }
 }
 
-export function readHistory({ source, sessionsRoot, codexRoot, sessionId, limit }) {
-  if (source === 'codex') return readCodexHistory({ codexRoot, sessionId, limit })
-  if (source === 'dsh' || !source) return readDshHistory({ sessionsRoot, sessionId, limit })
+export function readHistory({ source, sessionsRoot, codexRoot, sessionId, limit, before }) {
+  if (source === 'codex') return readCodexHistory({ codexRoot, sessionId, limit, before })
+  if (source === 'dsh' || !source) return readDshHistory({ sessionsRoot, sessionId, limit, before })
   return { ok: false, code: 'UNKNOWN_SOURCE', error: '未知的会话来源' }
 }

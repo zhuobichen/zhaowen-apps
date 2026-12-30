@@ -49,6 +49,7 @@ public class DshApi {
         public String role = "";
         public String text = "";
         public long at;
+        public long seq;
         public String id = "";
     }
 
@@ -57,6 +58,9 @@ public class DshApi {
         public String error = "";
         public String code = "";
         public String title = "";
+        public String workspace = "";
+        public boolean hasMore;
+        public long oldestSeq;
         public final List<HistoryMessage> messages = new ArrayList<>();
     }
 
@@ -145,6 +149,10 @@ public class DshApi {
     }
 
     public static HistoryResult fetchHistory(List<String> servers, String token, String source, String sessionId, int limit) {
+        return fetchHistory(servers, token, source, sessionId, limit, -1);
+    }
+
+    public static HistoryResult fetchHistory(List<String> servers, String token, String source, String sessionId, int limit, long beforeSeq) {
         HistoryResult result = new HistoryResult();
         if (servers == null || servers.isEmpty()) {
             result.error = "未配置电脑地址";
@@ -156,7 +164,8 @@ public class DshApi {
             try {
                 String q = "/api/mobile/history?source=" + URLEncoder.encode(source == null ? "dsh" : source, "UTF-8")
                         + "&sessionId=" + URLEncoder.encode(sessionId == null ? "" : sessionId, "UTF-8")
-                        + "&limit=" + limit;
+                        + "&limit=" + limit
+                        + (beforeSeq > 0 ? "&before=" + beforeSeq : "");
                 c = (HttpURLConnection) new URL(base + q).openConnection();
                 c.setConnectTimeout(3000);
                 c.setReadTimeout(12000);
@@ -172,6 +181,9 @@ public class DshApi {
                 result.code = obj.optString("code", "");
                 result.error = obj.optString("error", "");
                 result.title = obj.optString("title", "");
+                result.workspace = obj.optString("workspace", "");
+                result.hasMore = obj.optBoolean("hasMore", false);
+                result.oldestSeq = obj.optLong("oldestSeq", 0);
                 JSONArray arr = obj.optJSONArray("messages");
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
@@ -180,6 +192,7 @@ public class DshApi {
                         m.role = o.optString("role", "");
                         m.text = o.optString("text", "");
                         m.at = o.optLong("at", 0);
+                        m.seq = o.optLong("seq", 0);
                         m.id = o.optString("id", "");
                         if (!m.text.isEmpty() && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
                     }

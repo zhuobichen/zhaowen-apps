@@ -1,7 +1,6 @@
 package com.zhaowen.dshmonitor;
 
 import android.content.Intent;
-import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -21,14 +20,20 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.google.android.material.button.MaterialButton;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 会话详情：只显示用户与助手的文字对话（工具调用/结果、推理与系统注入都由电脑端过滤），
- * 底部输入框把消息发送给对应会话。每 4 秒刷新一次，看到新回复。
+ * 初始加载最近 60 条；顶部「加载更早消息」按 before 游标向前翻页，能一直翻到会话开头。
+ * 底部输入框把消息发送给对应会话；每 4 秒刷新最新一页。
  */
 public class SessionDetailActivity extends AppCompatActivity {
     public static final String EXTRA_SOURCE = "source";
@@ -37,11 +42,13 @@ public class SessionDetailActivity extends AppCompatActivity {
     public static final String EXTRA_WORKSPACE = "workspace";
 
     private static final long POLL_MS = 4000;
+    private static final int PAGE_SIZE = 60;
 
     private Prefs prefs;
     private String source;
     private String sessionId;
     private String workspace;
+    private String titleText;
     private TextView titleView, subtitleView, banner;
     private LinearLayout messageList;
     private ScrollView scroll;
@@ -49,9 +56,14 @@ public class SessionDetailActivity extends AppCompatActivity {
     private MaterialButton btnSend;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean loadingHistory = new AtomicBoolean(false);
+    private final AtomicBoolean loadingOlder = new AtomicBoolean(false);
     private final AtomicBoolean sending = new AtomicBoolean(false);
+
+    private List<DshApi.HistoryMessage> latestMessages = new ArrayList<>();
+    private final List<DshApi.HistoryMessage> olderMessages = new ArrayList<>();
+    private boolean olderLoaded = false;
+    private boolean olderHasMore = false;
     private String lastSignature = "";
-    private boolean firstRender = true;
 
     private final Runnable poll = new Runnable() {
         @Override public void run() {
@@ -71,8 +83,8 @@ public class SessionDetailActivity extends AppCompatActivity {
         if (sessionId == null) sessionId = "";
         workspace = intent.getStringExtra(EXTRA_WORKSPACE);
         if (workspace == null) workspace = "";
-        String title = intent.getStringExtra(EXTRA_TITLE);
-        if (title == null || title.isEmpty()) title = sessionId.length() > 8 ? sessionId.substring(0, 8) : sessionId;
+        titleText = intent.getStringExtra(EXTRA_TITLE);
+        if (titleText == null || titleText.isEmpty()) titleText = sessionId.length() > 8 ? sessionId.substring(0, 8) : sessionId;
 
         titleView = findViewById(R.id.title);
         subtitleView = findViewById(R.id.subtitle);
@@ -81,14 +93,18 @@ public class SessionDetailActivity extends AppCompatActivity {
         scroll = findViewById(R.id.historyScroll);
         input = findViewById(R.id.inputMessage);
         btnSend = findViewById(R.id.btnSend);
-        titleView.setText(title);
+        applyHeader();
+
+        findViewById(R.id.btnBack).setOnClickListener(v -> finish());
+        btnSend.setOnClickListener(v -> sendMessage());
+    }
+
+    private void applyHeader() {
+        titleView.setText(titleText);
         StringBuilder sub = new StringBuilder(DshApi.sourceLabel(source));
         if (!workspace.isEmpty()) sub.append(" · ").append(workspace);
         sub.append(" · 仅文字对话");
         subtitleView.setText(sub.toString());
-
-        findViewById(R.id.btnBack).setOnClickListener(v -> finish());
-        btnSend.setOnClickListener(v -> sendMessage());
     }
 
     @Override protected void onResume() {
@@ -111,16 +127,52 @@ public class SessionDetailActivity extends AppCompatActivity {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
+    private List<DshApi.HistoryMessage> mergedMessages() {
+        Map<String, DshApi.HistoryMessage> byId = new LinkedHashMap<>();
+        for (DshApi.HistoryMessage m : olderMessages) byId.put(messageKey(m), m);
+        for (DshApi.HistoryMessage m : latestMessages) byId.put(messageKey(m), m);
+        List<DshApi.HistoryMessage> all = new ArrayList<>(byId.values());
+        Collections.sort(all, Comparator.comparingLong(m -> m.seq > 0 ? m.seq : m.at));
+        return all;
+    }
+
+    private static String messageKey(DshApi.HistoryMessage m) {
+        if (!TextUtils.isEmpty(m.id)) return m.id;
+        return m.seq + "|" + m.role + "|" + m.at;
+    }
+
+    private boolean hasOlder() {
+        return olderLoaded ? olderHasMore : latestMessagesHasMore;
+    }
+
+    private boolean latestMessagesHasMore = false;
+
     private void loadHistory() {
         if (!loadingHistory.compareAndSet(false, true)) return;
         final List<String> servers = prefs.serverList();
         final String token = prefs.token();
         new Thread(() -> {
-            DshApi.HistoryResult result = DshApi.fetchHistory(servers, token, source, sessionId, 60);
+            DshApi.HistoryResult result = DshApi.fetchHistory(servers, token, source, sessionId, PAGE_SIZE);
             runOnUiThread(() -> {
                 loadingHistory.set(false);
+                if (isFinishing() || isDestroyed()) return;
                 if (result.ok) {
-                    renderHistory(result.messages);
+                    if (!TextUtils.isEmpty(result.title)) titleText = result.title;
+                    if (!TextUtils.isEmpty(result.workspace)) workspace = result.workspace;
+                    applyHeader();
+                    latestMessages = result.messages;
+                    latestMessagesHasMore = result.hasMore;
+                    if (olderLoaded) {
+                        // 最新一页滚动后，把早先加载的旧消息限制在最新页之前，避免重复/错位。
+                        long boundary = latestMessages.isEmpty() ? Long.MAX_VALUE : (latestMessages.get(0).seq > 0 ? latestMessages.get(0).seq : Long.MAX_VALUE);
+                        List<DshApi.HistoryMessage> kept = new ArrayList<>();
+                        for (DshApi.HistoryMessage m : olderMessages) {
+                            if (m.seq > 0 && m.seq < boundary) kept.add(m);
+                        }
+                        olderMessages.clear();
+                        olderMessages.addAll(kept);
+                    }
+                    renderHistory(mergedMessages(), hasOlder(), false);
                     banner.setVisibility(View.GONE);
                 } else {
                     banner.setVisibility(View.VISIBLE);
@@ -130,12 +182,63 @@ public class SessionDetailActivity extends AppCompatActivity {
         }, "dsh-history").start();
     }
 
-    private void renderHistory(List<DshApi.HistoryMessage> messages) {
+    private void loadOlder() {
+        List<DshApi.HistoryMessage> merged = mergedMessages();
+        long oldestSeq = 0;
+        if (!merged.isEmpty()) oldestSeq = merged.get(0).seq;
+        if (oldestSeq <= 0) return;
+        if (!loadingOlder.compareAndSet(false, true)) return;
+        final long beforeSeq = oldestSeq;
+        final List<String> servers = prefs.serverList();
+        final String token = prefs.token();
+        lastSignature = ""; // 让加载按钮进入“加载中”
+        renderHistory(merged, hasOlder(), false);
+        new Thread(() -> {
+            DshApi.HistoryResult result = DshApi.fetchHistory(servers, token, source, sessionId, PAGE_SIZE, beforeSeq);
+            runOnUiThread(() -> {
+                loadingOlder.set(false);
+                if (isFinishing() || isDestroyed()) return;
+                if (result.ok) {
+                    olderLoaded = true;
+                    olderHasMore = result.hasMore;
+                    List<DshApi.HistoryMessage> fetched = result.messages;
+                    // 往旧消息列表头部追加
+                    List<DshApi.HistoryMessage> combined = new ArrayList<>(fetched);
+                    combined.addAll(olderMessages);
+                    olderMessages.clear();
+                    olderMessages.addAll(combined);
+                    renderHistory(mergedMessages(), olderHasMore, true);
+                    scroll.post(() -> scroll.scrollTo(0, 0));
+                    banner.setVisibility(View.GONE);
+                } else {
+                    banner.setVisibility(View.VISIBLE);
+                    banner.setText("加载更早消息失败：" + result.error);
+                }
+            });
+        }, "dsh-history-older").start();
+    }
+
+    private void renderHistory(List<DshApi.HistoryMessage> messages, boolean moreOlder, boolean scrollToTop) {
         StringBuilder sig = new StringBuilder();
-        for (DshApi.HistoryMessage m : messages) sig.append(m.id).append('|').append(m.role).append('|').append(m.text.hashCode()).append('\n');
+        sig.append(moreOlder).append('|').append(loadingOlder.get()).append('|');
+        for (DshApi.HistoryMessage m : messages) sig.append(messageKey(m)).append('|').append(m.role).append('|').append(m.text.hashCode()).append('\n');
         if (sig.toString().equals(lastSignature)) return;
         lastSignature = sig.toString();
+
+        boolean wasAtBottom = true;
+        View child = scroll.getChildAt(0);
+        if (child != null) {
+            wasAtBottom = child.getBottom() - scroll.getScrollY() - scroll.getHeight() < dp(180);
+        }
         messageList.removeAllViews();
+        if (moreOlder) {
+            MaterialButton olderBtn = new MaterialButton(this);
+            olderBtn.setText(loadingOlder.get() ? "加载中…" : "加载更早消息");
+            olderBtn.setEnabled(!loadingOlder.get());
+            olderBtn.setTextSize(12);
+            olderBtn.setOnClickListener(v -> loadOlder());
+            messageList.addView(olderBtn);
+        }
         if (messages.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText("还没有可显示的文字对话。工具调用、推理过程和系统上下文不会显示。");
@@ -148,8 +251,10 @@ public class SessionDetailActivity extends AppCompatActivity {
             SimpleDateFormat fmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
             for (DshApi.HistoryMessage m : messages) addBubble(m, fmt);
         }
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-        if (firstRender) firstRender = false;
+        scroll.post(() -> {
+            if (scrollToTop) scroll.scrollTo(0, 0);
+            else if (wasAtBottom) scroll.fullScroll(View.FOCUS_DOWN);
+        });
     }
 
     private void addBubble(DshApi.HistoryMessage m, SimpleDateFormat fmt) {

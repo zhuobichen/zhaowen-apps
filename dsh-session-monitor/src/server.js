@@ -415,6 +415,7 @@ export function createHttpServer(token, version = '0.0.0') {
       const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
       const sessionId = url.searchParams.get('sessionId') || ''
       const limit = url.searchParams.get('limit') || '60'
+      const before = url.searchParams.get('before') || ''
       let result
       try {
         result = readHistory({
@@ -423,6 +424,7 @@ export function createHttpServer(token, version = '0.0.0') {
           codexRoot: lastSnapshot?.codexRoot || codexHome(),
           sessionId,
           limit,
+          before,
         })
       } catch (error) {
         result = { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }

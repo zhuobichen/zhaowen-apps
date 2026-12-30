@@ -15,6 +15,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { DshMetadata, dshHomeFromSessionsRoot } from './dsh-meta.js'
 
 export const LOG_FILE_NAME = 'session.v4.jsonl.zstd'
 const DEFAULT_RECENT_WINDOW_MS = 48 * 3600 * 1000 // 发现新文件时，只看最近 48h 内修改过的会话
@@ -164,6 +165,7 @@ export class SessionScanner {
       scanStartTime = now(),
       maxFileBytes = Number.POSITIVE_INFINITY,
       notifyEndedSeqs = null,
+      dshHome = dshHomeFromSessionsRoot(sessionsRoot),
     } = options || {}
     // Last epoch, per session + turn + reason. Matches the mobile service's
     // completion key (without endedAt) so the same completion never replays.
@@ -176,6 +178,7 @@ export class SessionScanner {
     this.completedWindowMs = completedWindowMs
     this.scanStartTime = scanStartTime
     this.maxFileBytes = maxFileBytes
+    this.metadata = new DshMetadata({ dshHome })
     this.tracked = new Map() // file path -> record
   }
 
@@ -246,8 +249,8 @@ export class SessionScanner {
     return {
       source: 'dsh',
       sessionId: rec.sessionId,
-      title: rec.title || '未命名会话',
-      workspace: basenameOf(rec.cwd),
+      title: this.metadata.titleOf(rec.sessionId, rec.title || '') || '未命名会话',
+      workspace: this.metadata.workspaceOf(rec.sessionId, rec.cwd),
       cwd: rec.cwd,
       endedAt: end.time,
       durationMs: end.durationMs,
@@ -425,7 +428,7 @@ export class SessionScanner {
     // 会话在本次启动之后才完成的（哪怕第一次读到它时已经结束）→ 补一条通知
     for (const end of ends) {
       const key = `${rec.sessionId}|${end.turn}|${end.reason}`
-      if (rec.depth !== 0 || rec.seeded || end.time <= this.scanStartTime) continue
+      if (rec.depth !== 0 || rec.seeded || this.metadata.isArchived(rec.sessionId) || end.time <= this.scanStartTime) continue
       if (isReseed && previousEnd && end.seq <= previousEnd.seq) continue
       const sentAt = this.notified.get(key) ?? -Infinity
       if (end.time <= sentAt) continue
@@ -491,7 +494,7 @@ export class SessionScanner {
     rec.readFailures = 0
     for (const end of rec.newEnds) {
       const key = `${rec.sessionId}|${end.turn}|${end.reason}`
-      if (rec.depth !== 0 || rec.seeded) continue
+      if (rec.depth !== 0 || rec.seeded || this.metadata.isArchived(rec.sessionId)) continue
       const sentAt = this.notified.get(key) ?? -Infinity
       if (end.time <= sentAt) continue
       this.notified.set(key, end.time)
@@ -504,6 +507,7 @@ export class SessionScanner {
 
   scan() {
     const now = this.now()
+    this.metadata.refresh()
     const files = listSessionFiles(this.sessionsRoot)
     const seenFiles = new Set()
     const completions = []
@@ -550,12 +554,13 @@ export class SessionScanner {
     for (const rec of this.tracked.values()) {
       if (!rec.baselineReady) continue
       if (rec.depth !== 0) continue
+      if (this.metadata.isArchived(rec.sessionId)) continue
       const lastActivityAt = rec.lastEventTime || rec.mtimeMs
       const base = {
         source: 'dsh',
         sessionId: rec.sessionId,
-        title: rec.title || '未命名会话',
-        workspace: basenameOf(rec.cwd),
+        title: this.metadata.titleOf(rec.sessionId, rec.title || '') || '未命名会话',
+        workspace: this.metadata.workspaceOf(rec.sessionId, rec.cwd),
         cwd: rec.cwd,
         lastActivityAt,
       }

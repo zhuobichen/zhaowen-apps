@@ -34,6 +34,6 @@ jobs:
         run: ls -lh app/build/outputs/apk/debug/
       - uses: actions/upload-artifact@v4
         with:
-          name: dsh-session-monitor-v0.2.0-debug
+          name: dsh-session-monitor-debug
           path: dsh-session-monitor/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

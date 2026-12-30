@@ -6,6 +6,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { readDshDialog, readDshHistory, readCodexHistory, dshDialogFromEvent } from '../src/history.js'
 import { CodexScanner } from '../src/codex.js'
+import { SessionScanner } from '../src/monitor.js'
 
 function zstdLine(obj) {
   return zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + '\n'))
@@ -51,6 +52,75 @@ test('DSH 历史：source kind 缺失时允许，但非 user 来源都不展示'
   assert.equal(a.text, '旧格式')
   const b = dshDialogFromEvent({ type: 'user/message', seq: 2, time: 1, data: { source: { kind: 'agent-message' }, content: [{ type: 'text', text: '别展示' }] } })
   assert.equal(b, null)
+})
+
+test('DSH 历史分页：最近 20 条 + before 游标能继续向前翻到开头', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-page-'))
+  try {
+    const events = [{ type: 'session', version: 4, id: 'session-page1234', cwd: 'D:\\work\\demo', isSeeded: false, delegationDepth: 0 }]
+    for (let i = 0; i < 130; i++) {
+      events.push(i % 2 === 0
+        ? { type: 'user/message', seq: i, time: 1000 + i, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `问 ${i}` }] } }
+        : { type: 'assistant/message', seq: i, time: 1000 + i, data: { message: { role: 'assistant', content: [{ type: 'text', text: `答 ${i}` }] } } })
+    }
+    const file = makeFile(root, path.join('ws', 'session-page1234', 'session.v4.jsonl.zstd'), events)
+    let page = readDshDialog(file, { limit: 20 })
+    assert.equal(page.messages.length, 20)
+    assert.equal(page.messages[0].text, '问 110')
+    assert.equal(page.messages[19].text, '答 129')
+    assert.equal(page.hasMore, true)
+    assert.equal(page.oldestSeq, 110)
+    let before = page.oldestSeq
+    let all = page.messages.slice()
+    let rounds = 0
+    while (page.hasMore && rounds < 10) {
+      page = readDshDialog(file, { limit: 20, beforeSeq: before })
+      if (!page.messages.length) break
+      all = page.messages.concat(all)
+      before = page.oldestSeq
+      rounds++
+    }
+    assert.equal(all.length, 130)
+    assert.equal(all[0].text, '问 0')
+    assert.equal(all[all.length - 1].text, '答 129')
+    assert.equal(page.hasMore, false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DSH 显示元数据与 WebUI 对齐：工作区标题和投影缓存标题，且隐藏归档会话', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-meta-'))
+  try {
+    makeFile(root, path.join('sessions', 'ws', 'session-meta1234', 'session.v4.jsonl.zstd'), [
+      { type: 'session', version: 4, id: 'session-meta1234', cwd: 'D:\\work\\demo', isSeeded: false, delegationDepth: 0 },
+      { type: 'turn/start', seq: 0, time: 1000, data: { turn: 1 } },
+      { type: 'session/title', seq: 1, time: 1001, data: { title: '日志里的旧标题' } },
+    ])
+    makeFile(root, path.join('sessions', 'ws', 'session-arch1234', 'session.v4.jsonl.zstd'), [
+      { type: 'session', version: 4, id: 'session-arch1234', cwd: 'D:\\work\\demo', isSeeded: false, delegationDepth: 0 },
+      { type: 'turn/start', seq: 0, time: 1000, data: { turn: 1 } },
+    ])
+    fs.mkdirSync(path.join(root, 'storages', 'session_projcache', 'sessions'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'storages'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'storages', 'workspace.json'), JSON.stringify({
+      global: { archivedSessionIds: ['session-arch1234'] },
+      tables: { workspaces: { w1: { title: '个人管理', sessionIds: ['session-meta1234', 'session-arch1234'] } } },
+    }))
+    fs.writeFileSync(path.join(root, 'storages', 'session_projcache', 'sessions', 'session-meta1234.json'), JSON.stringify({
+      record: { rows: { title: { val: 'WebUI 显示标题' } } },
+    }))
+    const scanner = new SessionScanner({ sessionsRoot: path.join(root, 'sessions'), now: () => 5000, scanStartTime: 5 })
+    const snap = scanner.scan().snapshot
+    assert.equal(snap.running.length, 1)
+    assert.equal(snap.running[0].title, 'WebUI 显示标题')
+    assert.equal(snap.running[0].workspace, '个人管理')
+    const hist = readDshHistory({ sessionsRoot: path.join(root, 'sessions'), sessionId: 'session-meta1234', limit: 10 })
+    assert.equal(hist.title, 'WebUI 显示标题')
+    assert.equal(hist.workspace, '个人管理')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 function codexLine(timestamp, type, payload) {
