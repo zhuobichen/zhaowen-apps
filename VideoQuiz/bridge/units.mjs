@@ -107,6 +107,33 @@ function writeJsonAtomic(path, value) {
   renameSync(tmp, path);
 }
 
+/**
+ * 结果里到底有没有「答案」—— done 的判据。
+ *
+ * 只校验到「是个 object」不够：{"answer":"第1题选B"} 没有 items、
+ * {"items":"oops"} 不是数组、{} 什么都没有 —— 三种都会被标成 done，
+ * 而 paper.answers 仍是 {}。这里按 mergeIntoPaper 的同一套形状判定：
+ * items 里至少有一条「有题号且有答案」，或顶层 answer 是非空字符串。
+ * @param {unknown} result
+ * @returns {number} 可采纳的答案条数（0 = 没有可用答案）
+ */
+export function countUsableAnswers(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return 0;
+  let count = 0;
+  const items = Array.isArray(result.items) ? result.items : [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.id === undefined || item.id === null || String(item.id).trim() === '') continue;
+    // 与 mergeIntoPaper 一致：新格式 brief，旧格式只有 answer
+    const brief = item.brief ?? item.answer ?? null;
+    if (brief === null || brief === undefined || String(brief).trim() === '') continue;
+    count += 1;
+  }
+  if (count > 0) return count;
+  if (typeof result.answer === 'string' && result.answer.trim() !== '') return 1;
+  return 0;
+}
+
 export class UnitQueue {
   /**
    * @param {object} options
@@ -456,8 +483,18 @@ export class UnitQueue {
         }
 
         const result = this.collectResult(unit);
-        if (this.isFinished && (!result || typeof result !== 'object' || Array.isArray(result))) {
-          throw new Error('结果文件无效或已不可读，请重试');
+        if (this.isFinished) {
+          // 文件稳定只说明会话停了笔，不代表它真答了题。只校验到 object 层会让
+          // {}、{"items":"oops"}、只有 answer 没有 items 这类半成品进入 done，
+          // 试卷里却一条答案都没有。判据交给 countUsableAnswers，失败仍走
+          // 现有那条「结果无效 → 抛错 → failed」的路，不新增状态。
+          if (countUsableAnswers(result) === 0) {
+            throw new Error(
+              (result && typeof result === 'object' && !Array.isArray(result))
+                ? '结果里没有可用答案（items 为空或缺少题号/答案，顶层 answer 也为空），请重试'
+                : '结果文件无效或已不可读，请重试',
+            );
+          }
         }
         unit.finishedAt = new Date().toISOString();
         unit.error = null;

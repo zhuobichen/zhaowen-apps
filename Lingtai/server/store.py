@@ -313,7 +313,21 @@ def move_to_trash(full):
 
 
 def _remove_trashed(book_id, info, *, automatic=False):
-    """Only detach the entry after its own file was removed successfully."""
+    """Only detach the entry once its own file is definitely gone.
+
+    "Gone" has two shapes, and both must be allowed to converge:
+      1. the file was still there and we just removed it;
+      2. the file was already missing — a previous attempt removed it but the
+         index write failed. Before, this was treated as "not removable", so the
+         entry stayed in trash forever while its file no longer existed: the
+         expired sweep always returned [] and permanent delete always said
+         "已保留".
+
+    Case 2 is only accepted when the entry really points at BOOKS_DIR/<id>:
+    a missing file behind a foreign path may just be the user moving the book
+    elsewhere, which needs a human decision. A file that is still there with a
+    different identity was replaced by the user — never treated as deleted.
+    """
     if ("\x00" in book_id or os.path.basename(book_id) != book_id
             or os.path.splitext(book_id)[1].lower() not in SUPPORTED_EXT):
         return False
@@ -321,11 +335,16 @@ def _remove_trashed(book_id, info, *, automatic=False):
     if info.get("path") != path or os.path.islink(path):
         return False
     expected = info.get("fileIdentity")
+    if not os.path.isfile(path):
+        # 文件已经不在了，但条目确实指向这个位置 —— 视为已删除，允许摘条目。
+        # identity 缺失（旧条目）也接受：文件已不在原位置，identity 无从核对，
+        # 而条目已过保留期，再卡着只会让它永远留在回收站里删不掉。
+        return True
     if automatic and expected is None:
         return False  # legacy entries require a manual decision
+    if expected is not None and expected != _identity(path):
+        return False  # 同名但已被换成别的文件，不能当删除处理
     try:
-        if not os.path.isfile(path) or (expected is not None and expected != _identity(path)):
-            return False
         os.remove(path)
     except OSError:
         return False
@@ -363,6 +382,18 @@ def restore_from_trash(book_id):
         path = os.path.join(BOOKS_DIR, book_id)
         if os.path.basename(book_id) != book_id or not os.path.isfile(path):
             return None, "找不到原书文件，请先恢复文件"
+        # 删除路径用 fileIdentity 防误删，恢复路径也必须核对：否则删书后把同名
+        # 文件换成别的内容，恢复会把旧笔记/旧进度挂到另一份文件上。
+        # identity 缺失是旧条目，保持原有兼容行为。
+        expected = info.get("fileIdentity")
+        if expected is not None:
+            try:
+                current = _identity(path)
+            except OSError:
+                current = None
+            if current != expected:
+                return None, ("原书文件已被替换或改动，为避免把旧笔记和进度挂到别的文件上，"
+                              "已拒绝恢复；请确认该文件确实是原来那本，再手动处理")
         meta = info.get("metadata")
         if meta is None:
             # Older entries only kept some fields. Restore every field available.

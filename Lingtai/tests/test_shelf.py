@@ -261,3 +261,121 @@ class ShelfTests(unittest.TestCase):
                 {"book_id": self.book, "content": "same"}, {})["ok"])
         notes = self.store.load_library()["books"][self.book]["notes"]
         self.assertEqual(len({n["id"] for n in notes}), len(notes))
+
+    # ---- 文件已删但索引回写失败: 必须能收敛 -------------------------------
+
+    def _add_trashed(self, name, *, expired):
+        path = Path(self.store.BOOKS_DIR) / name
+        path.write_text(name, encoding="utf-8")
+        self.addCleanup(lambda: path.exists() and path.unlink())
+        self.store.move_to_trash(str(path))
+        lib = self.store.load_library()
+        if expired:
+            lib["trash"][name]["deletedAt"] = 1
+        self.store.save_library(lib)
+        return path
+
+    def _failing_save_once(self):
+        """save_library 第一次抛错、之后正常 —— 模拟「文件已删、回写失败」。"""
+        real = self.store.save_library
+        calls = []
+
+        def flaky(data):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            return real(data)
+
+        return flaky
+
+    def test_failed_index_write_after_removal_converges_on_next_run(self):
+        self.soft_delete()
+        second = "第二本.txt"
+        second_path = self._add_trashed(second, expired=True)
+        kept = "未过期.txt"
+        kept_path = self._add_trashed(kept, expired=False)
+        lib = self.store.load_library()
+        lib["trash"][self.book]["deletedAt"] = 1
+        self.store.save_library(lib)
+
+        with patch.object(self.store, "save_library", self._failing_save_once()):
+            with self.assertRaises(OSError):
+                self.store.clean_expired_trash()
+
+        # 文件确实删掉了, 索引却还是旧的那份 —— 这正是过去卡死的状态
+        self.assertFalse(self.source.exists())
+        self.assertFalse(second_path.exists())
+        self.assertEqual(sorted(self.store.load_library()["trash"]),
+                         sorted([self.book, second, kept]))
+
+        # 下一轮: 不再删任何文件, 但必须把两条死条目摘掉并落盘
+        with patch.object(self.store.os, "remove") as remove:
+            self.assertEqual(sorted(self.store.clean_expired_trash()),
+                             sorted([self.book, second]))
+            remove.assert_not_called()
+        trash = self.store.load_library()["trash"]
+        self.assertEqual(list(trash), [kept])
+        self.assertTrue(kept_path.exists())
+        # 别的记录不受影响
+        self.assertNotIn(self.book, self.store.load_library()["books"])
+
+    def test_permanent_delete_converges_after_failed_index_write(self):
+        self.soft_delete()
+        lib = self.store.load_library()
+        lib["trash"][self.book]["deletedAt"] = 1
+        self.store.save_library(lib)
+
+        with patch.object(self.store, "save_library", self._failing_save_once()):
+            with self.assertRaises(OSError):
+                self.store.clean_expired_trash()
+        self.assertFalse(self.source.exists())
+        self.assertIn(self.book, self.store.load_library()["trash"])
+
+        info, err = self.store.permanently_delete_from_trash(self.book)
+        self.assertIsNone(err)
+        self.assertEqual(info["title"], self.meta["title"])
+        self.assertEqual(self.store.load_library()["trash"], {})
+
+    def test_missing_file_with_a_foreign_path_is_still_a_manual_case(self):
+        """条目路径对不上（书被搬走/换过）时, 不能当「已删除」结算。"""
+        self.soft_delete()
+        lib = self.store.load_library()
+        lib["trash"][self.book]["deletedAt"] = 1
+        lib["trash"][self.book]["path"] = str(Path(self.store.BOOKS_DIR) / "别处" / self.book)
+        self.store.save_library(lib)
+        self.source.unlink()
+
+        self.assertEqual(self.store.clean_expired_trash(), [])
+        self.assertTrue(self.store.permanently_delete_from_trash(self.book)[1])
+        self.assertIn(self.book, self.store.load_library()["trash"])
+
+    def test_expired_legacy_entry_with_a_missing_file_also_converges(self):
+        """旧条目没有 fileIdentity: 文件已不在也要能摘掉, 不能永远卡在回收站。"""
+        self.store.save_library({"books": {}, "trash": {self.book: {
+            "title": "旧条目", "deletedAt": 1,
+            "path": str(Path(self.store.BOOKS_DIR) / self.book),
+        }}})
+        self.source.unlink()
+
+        self.assertEqual(self.store.clean_expired_trash(), [self.book])
+        self.assertEqual(self.store.load_library()["trash"], {})
+
+    # ---- 恢复也必须核对 fileIdentity ---------------------------------------
+
+    def test_restore_refuses_a_replaced_file_with_a_different_identity(self):
+        self.soft_delete()
+        self.source.write_text("同名文件，但这是另一份内容", encoding="utf-8")
+
+        info, err = self.store.restore_from_trash(self.book)
+        self.assertIsNone(info)
+        self.assertTrue(err)
+        self.assertIn("已被替换或改动", err)
+        shelf = self.store.load_library()
+        self.assertEqual(shelf["books"], {}, "不能把旧笔记挂到新文件上")
+        self.assertIn(self.book, shelf["trash"], "条目必须原样留在回收站, 交人工决定")
+        # HTTP 层要把它当冲突报回去, 不能静默成功
+        handler = Mock()
+        handler._read_body.return_value = json.dumps({"book_id": self.book}).encode()
+        self.routes.Handler._api_trash_restore(handler)
+        self.assertEqual(handler._json.call_args.args[0], 409)
+        self.assertIn("已被替换或改动", handler._json.call_args.args[1]["error"])
