@@ -4,6 +4,7 @@ import os
 import json
 import time
 import re
+import uuid
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -879,6 +880,9 @@ def _tool_categorize_book(args, context):
     if not book_path(bid):
         return make_tool_result(False, error="找不到这本书: {}".format(bid), retryable=False)
     lib = load_library()
+    if bid in lib.get("trash", {}):
+        return make_tool_result(False, error="《{}》在回收站，请先恢复再修改".format(bid),
+                                retryable=False)
     meta = lib.setdefault("books", {}).setdefault(bid, {})
     meta["category"] = cat
     cats = lib.setdefault("categories", [])
@@ -905,6 +909,9 @@ def _tool_batch_categorize(args, context):
         cat = item.get("category", "")
         if not book_path(bid):
             results.append({"book_id": bid, "ok": False, "error": "找不到"})
+            continue
+        if bid in lib.get("trash", {}):
+            results.append({"book_id": bid, "ok": False, "error": "在回收站，请先恢复"})
             continue
         meta = lib.setdefault("books", {}).setdefault(bid, {})
         meta["category"] = cat
@@ -1079,11 +1086,16 @@ def _tool_create_note(args, context):
     if not content:
         return make_tool_result(False, error="笔记内容不能为空", retryable=False)
     lib = load_library()
+    if bid in lib.get("trash", {}):
+        return make_tool_result(False, error="《{}》在回收站，请先恢复再记笔记".format(bid),
+                                retryable=False)
     meta = lib.setdefault("books", {}).setdefault(bid, {})
     notes = meta.setdefault("notes", [])
     now = int(time.time())
     note = {
-        "id": "note-{}-{}".format(now, id(content) & 0xffff),
+        # 旧写法是 id(content) & 0xffff：同一秒内相同内容必然撞 id，之后按 id
+        # 更新/删除会一次影响多条。HTTP 路由那边早就用 uuid 了，这里对齐。
+        "id": "note-" + uuid.uuid4().hex,
         "content": content,
         "page": meta.get("page", 0),
         "progress": meta.get("progress", 0),
@@ -1525,4 +1537,3 @@ def call_llm_stream(config, messages, tools=None):
             yield json.loads(line_str[5:].strip())
         except Exception:
             pass
-

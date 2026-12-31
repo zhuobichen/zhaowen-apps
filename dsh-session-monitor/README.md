@@ -71,7 +71,7 @@ Codex 使用官方 CLI：后台运行 `codex exec resume --all <session-id> -`�
 - 通知由页面通过浏览器的 Notification API 弹出（Edge/Chrome 的 `--app` 窗口会转成 Windows 系统通知；与 DSH 的 done-toast / session-notify 插件同一机制）。首次使用需要在页面里允许一次通知权限：首次点击页面会弹授权，或到「设置 → 桌面通知 →「授权并测试」」。授权按浏览器 profile 记住；窗口最小化时仍会弹，关闭窗口即退出。
 - 界面使用 **Edge/Chrome `--app=<url>`** 的无地址栏窗口，profile 独立放在 `.data/browser-profile/`。
   - 说明：没有用 Electron —— 本机的 Electron 43 运行时启动即崩溃（`0xc0000005`，试了 42 也如此），所以改用本机浏览器承载窗口 + Node 本地服务。窗口没有托盘图标，关闭窗口只关界面，后台服务仍在跑（`停止.cmd` 停服务）。
-- 本地服务只绑 `127.0.0.1`，带每进程随机 token；`启动.vbs` 启动时把带 token 的 URL 交给浏览器，随后换成 HttpOnly Cookie。API 默认需要 token，避免本机其它页面顺手读到会话标题。
+- 服务默认监听 `0.0.0.0:47810`（要用手机 / 局域网 / Tailscale 拉状态；想只留本机，在 `.data/config.json` 里把 `bindHost` 改成 `127.0.0.1`），带每进程随机 token；`启动.vbs` 启动时把带 token 的 URL 交给浏览器，随后换成 HttpOnly Cookie。API 默认需要 token，避免同网段的其它页面顺手读到会话标题。
 - 设置（右下角齿轮）：更换/打开会话目录、发一条测试通知、开机启动（在 Windows「启动」文件夹写一个 `.vbs`，可在设置里关掉）。
 
 ## 设置与本地文件

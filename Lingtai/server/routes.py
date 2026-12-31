@@ -949,6 +949,11 @@ class Handler(BaseHTTPRequestHandler):
         current = load_library()
         if payload.get("trash", current["trash"]) != current["trash"]:
             return self._json(409, {"error": "请通过回收站管理已移除的书籍"})
+        incoming = payload.get("books")
+        if isinstance(incoming, dict):
+            for bid in list(incoming):
+                if bid in current["trash"]:
+                    incoming.pop(bid)  # 回收站里的书不能在书架上重建记录
         current.update(payload)
         save_library(current)
         self._json(200, {"ok": True})
@@ -1034,6 +1039,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "id1 and id2 required"})
         lib = load_library()
         books = lib.setdefault("books", {})
+        trash = lib.get("trash", {})
+        if id1 in trash or id2 in trash:
+            return self._json(409, {"error": "书在回收站，请先恢复"})
         meta1 = books.setdefault(id1, {})
         meta2 = books.setdefault(id2, {})
         pos1 = meta1.get("position")
@@ -1041,9 +1049,13 @@ class Handler(BaseHTTPRequestHandler):
         # 如果都没有 position, 初始化为当前文件顺序
         if pos1 is None and pos2 is None:
             all_books = scan_books()
-            for i, b in enumerate(all_books):
+            i = 0
+            for b in all_books:
                 bid = b["id"]
+                if bid in trash:
+                    continue  # 回收站里的书不能重建书架记录
                 books.setdefault(bid, {})["position"] = i
+                i += 1
             pos1 = books[id1].get("position")
             pos2 = books[id2].get("position")
         elif pos1 is None:
@@ -1058,4 +1070,3 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
-

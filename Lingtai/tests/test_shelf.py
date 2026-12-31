@@ -155,3 +155,90 @@ class ShelfTests(unittest.TestCase):
         self.assertEqual(self.store.load_library()["books"], {
             self.book: {"title": "raw", "notes": [{"content": "keep"}]},
         })
+
+    # ---- 旧前端 encodeURIComponent 写出的 key ---------------------------------
+
+    def test_browser_encoded_key_is_readable_and_merged(self):
+        """真实浏览器编码与 quote() 在 ()!'* 上不同，那条路径必须也能读回。"""
+        book = "深入理解计算机系统（第3版）(1).txt"
+        path = Path(self.store.BOOKS_DIR) / book
+        path.write_text("x", encoding="utf-8")
+        self.addCleanup(path.unlink)
+        js_key = self.store.js_encode_key(book)
+        self.assertNotEqual(js_key, quote(book))      # 差异就在这里：JS 不转义括号
+        self.assertTrue(js_key.endswith("(1).txt"))   # 钉住 JS 行为的特征
+        self.assertIn("%EF%BC%88", js_key)            # 全角括号两边都编码
+        self.file.write_text(json.dumps({"books": {js_key: self.meta}}, ensure_ascii=False),
+                             encoding="utf-8")
+        self.assertEqual(self.store.get_book_meta(self.store.load_library(), book), self.meta)
+        self.assertEqual(list(self.store.load_library()["books"]), [book])
+
+    def test_legacy_key_with_literal_percent_stays_literal(self):
+        """名字里本来就带 % 的文件不能被当成编码 key 吃掉。"""
+        book = "a%41b.txt"
+        path = Path(self.store.BOOKS_DIR) / book
+        path.write_text("x", encoding="utf-8")
+        self.addCleanup(path.unlink)
+        self.file.write_text(json.dumps({"books": {book: {"title": "literal"}}}), encoding="utf-8")
+        self.assertEqual(self.store.get_book_meta(self.store.load_library(), book),
+                         {"title": "literal"})
+        self.assertEqual(list(self.store.load_library()["books"]), [book])
+
+    # ---- 回收站与书架的互斥不变量 -------------------------------------------
+
+    def test_restore_survives_a_shelf_residue_record(self):
+        """旧排序/Agent 工具会给回收站里的书重建 books 记录，恢复不能被它挡住。"""
+        self.soft_delete()
+        lib = self.store.load_library()
+        lib["books"][self.book] = {"position": 3}
+        self.store.save_library(lib)
+        self.assertNotIn(self.book, self.store.load_library()["books"])
+        self.assertIsNone(self.store.restore_from_trash(self.book)[1])
+        restored = self.store.load_library()["books"][self.book]
+        self.assertEqual(restored["title"], self.meta["title"])
+        self.assertEqual(restored["notes"], self.meta["notes"])
+        self.assertEqual(restored["progress"], self.meta["progress"])
+
+    def test_expired_cleanup_is_not_blocked_by_a_residue_record(self):
+        self.soft_delete()
+        lib = self.store.load_library()
+        lib["books"][self.book] = {"position": 1}
+        lib["trash"][self.book]["deletedAt"] = 1
+        self.store.save_library(lib)
+        self.assertEqual(self.store.clean_expired_trash(), [self.book])
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.store.load_library()["trash"], {})
+
+    def test_agent_tools_refuse_a_trashed_book(self):
+        self.soft_delete()
+        before = self.store.load_library()["books"]
+        self.assertFalse(self.ai._tool_categorize_book(
+            {"book_id": self.book, "category": "B"}, {})["ok"])
+        self.assertFalse(self.ai._tool_create_note(
+            {"book_id": self.book, "content": "x"}, {})["ok"])
+        result = self.ai._tool_batch_categorize(
+            {"assignments": [{"book_id": self.book, "category": "B"}]}, {})
+        self.assertFalse(result["data"]["results"][0]["ok"])
+        self.assertEqual(self.store.load_library()["books"], before)
+
+    def test_reorder_refuses_trashed_ids_and_skips_them_on_first_sort(self):
+        handler = Mock()
+        self.soft_delete()
+        handler._read_body.return_value = json.dumps({"id1": self.book, "id2": "b.txt"}).encode()
+        self.routes.Handler._api_reorder_books(handler)
+        self.assertEqual(handler._json.call_args.args[0], 409)
+        for name in ("a.txt", "b.txt"):
+            path = Path(self.store.BOOKS_DIR) / name
+            path.write_text(name, encoding="utf-8")
+            self.addCleanup(path.unlink)
+        handler._read_body.return_value = json.dumps({"id1": "a.txt", "id2": "b.txt"}).encode()
+        self.routes.Handler._api_reorder_books(handler)
+        self.assertEqual(handler._json.call_args.args[0], 200)
+        self.assertNotIn(self.book, self.store.load_library()["books"])
+
+    def test_agent_note_ids_never_collide(self):
+        for _ in range(3):
+            self.assertTrue(self.ai._tool_create_note(
+                {"book_id": self.book, "content": "same"}, {})["ok"])
+        notes = self.store.load_library()["books"][self.book]["notes"]
+        self.assertEqual(len({n["id"] for n in notes}), len(notes))

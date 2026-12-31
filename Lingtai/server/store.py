@@ -20,6 +20,7 @@ __all__ = [
     "TRASH_RETENTION_SECONDS", "clean_expired_trash", "restore_from_trash",
     "permanently_delete_from_trash", "extract_book_text", "get_book_meta",
     "read_book_text", "pdf_extract_backend",
+    "js_encode_key", "legacy_keys_for", "decode_book_key",
 ]
 
 # --------------------------------------------------------------------------- #
@@ -37,6 +38,48 @@ class _Shelf(dict):
 _shelf_lock = RLock()
 
 
+# --------------------------------------------------------------------------- #
+#  历史 key: 前端曾用 JS 的 encodeURIComponent 写 library.json 的 key
+# --------------------------------------------------------------------------- #
+# encodeURIComponent 不转义 ! ' ( ) *，而 urllib.parse.quote 会把它们编成
+# %21 %27 %28 %29 %2A。旧前端用前者，旧后端 download_book 用后者，于是同一
+# 本书可能留下两种编码的 key。早先只按 quote() 比对，书名里带括号的书
+# （例如「深入理解计算机系统（第3版）(1).txt」）的旧 key 既不会被合并、
+# 也读不到，升级后笔记和阅读进度在界面上消失。
+_JS_SAFE = "!~*'()"
+
+
+def js_encode_key(name):
+    """与浏览器 encodeURIComponent 一致的编码。"""
+    return urllib.parse.quote(name, safe=_JS_SAFE)
+
+
+def legacy_keys_for(book_id):
+    """一本书可能对应的历史 key（JS 风格与 Python 风格，去重保序）。"""
+    keys = [js_encode_key(book_id), urllib.parse.quote(book_id)]
+    return [k for k in dict.fromkeys(keys) if k != book_id]
+
+
+def decode_book_key(key):
+    """把历史 key 还原成书名；不像「编码过的文件名」就返回 None。
+
+    判据是「按 JS 风格或 Python 风格编回去正好等于原 key」。这样既能认
+    encodeURIComponent 写出的 key，也不会把真实文件名里带 % 的
+    （例如 a%41b.txt）误判成编码。调用方仍需确认还原出的名字确实是书名。
+    """
+    if "%" not in key:
+        return None
+    try:
+        name = urllib.parse.unquote(key, errors="strict")
+    except (UnicodeError, ValueError):
+        return None
+    if (not name or name == key or "\x00" in name
+            or os.path.basename(name) != name
+            or key not in (js_encode_key(name), urllib.parse.quote(name))):
+        return None
+    return name
+
+
 def _validate(data):
     if not isinstance(data, dict):
         raise LibraryError("书架格式异常，请先备份并检查 library.json")
@@ -48,15 +91,14 @@ def _validate(data):
 
 
 def _normalize_book_keys(books):
-    # Older web clients used URL-encoded keys. Only fold an alias when the
-    # matching raw file exists and a distinct literal filename does not.
+    # Older clients wrote URL-encoded keys (JS encodeURIComponent or Python quote).
+    # Only fold an alias when the matching raw file exists and a distinct literal
+    # filename does not.
     for key in list(books):
-        if "%" not in key:
+        name = decode_book_key(key)
+        if name is None:
             continue
-        name = urllib.parse.unquote(key)
-        if (name == key or name != os.path.basename(name) or "\x00" in name
-                or urllib.parse.quote(name) != key
-                or not os.path.isfile(os.path.join(BOOKS_DIR, name))
+        if (not os.path.isfile(os.path.join(BOOKS_DIR, name))
                 or os.path.exists(os.path.join(BOOKS_DIR, key))):
             continue
         current = books.get(name, {})
@@ -65,6 +107,43 @@ def _normalize_book_keys(books):
             continue  # conflicting records need human review
         books[name] = {**old, **current}
         del books[key]
+
+
+# 回收站里的书不该留在 books 里；但历史 bug 会让写入方给它们补回这些字段。
+# 只有「整条记录都只是这些簿记字段」时才算残留、可以安全并回回收站元数据；
+# 记录里有 title/progress/notes 之外的实质内容时保持原样，交人工核对。
+_TRASH_RESIDUE_KEYS = {"position", "category", "notes"}
+
+
+def _reconcile_trash(shelf):
+    """不变量：回收站里的书不能在 books 里留记录。
+
+    历史上一处排序初始化和几个 Agent 工具会给已删除的书重建 books 记录，
+    后果是恢复时报「书架已有同名记录」、过期清理和永久删除都永远失败。
+    这里把这类残留并入回收站元数据后移除；写入侧另有拒绝。
+    内容是实质记录（带标题/进度等）时不自动处理 —— 那种冲突必须人工判断。
+    """
+    books, trash = shelf["books"], shelf["trash"]
+    for bid in list(trash):
+        residue = books.get(bid)
+        if not isinstance(residue, dict) or set(residue) - _TRASH_RESIDUE_KEYS:
+            continue
+        books.pop(bid, None)
+        if not residue:
+            continue
+        info = trash[bid]
+        meta = info.get("metadata")
+        if not isinstance(meta, dict):
+            meta = {k: v for k, v in info.items()
+                    if k not in ("path", "deletedAt", "originalCategory", "fileIdentity")}
+            info["metadata"] = meta
+        for k, v in residue.items():
+            if k == "notes" and isinstance(v, list) and isinstance(meta.get("notes"), list):
+                known = {n.get("id") for n in meta["notes"] if isinstance(n, dict)}
+                meta["notes"].extend(n for n in v
+                                     if isinstance(n, dict) and n.get("id") not in known)
+            elif k not in meta:
+                meta[k] = v
 
 
 def load_library():
@@ -79,6 +158,7 @@ def load_library():
         except (UnicodeError, json.JSONDecodeError) as exc:
             raise LibraryError("书架文件无法读取，请先备份并检查 library.json") from exc
         _normalize_book_keys(shelf["books"])
+        _reconcile_trash(shelf)
         shelf.source = raw
         return shelf
 
@@ -167,16 +247,18 @@ def get_book_meta(lib, book_id):
     """取一本书的元数据, 兼容历史上被写坏成 URL 编码的 key。
 
     download_book 曾经用 urllib.parse.quote(fname) 当 library.json 的 key,
-    而 scan_books() 返回的 id 是裸文件名 —— 于是中文/空格书名的 meta 查不到,
-    标题静默退化成文件名。这里兜一下, 让已经写坏的历史条目也能恢复正确标题,
-    不需要写迁移脚本。
+    旧前端用 encodeURIComponent 也写过 key（两者对 ! ' ( ) * 的处理不同）,
+    而 scan_books() 返回的 id 是裸文件名 —— 于是中文/空格/带括号书名的 meta
+    查不到, 标题静默退化成文件名、笔记和进度读回来是空的。这里两种编码都兜,
+    让已经写坏的历史条目也能恢复, 不需要写迁移脚本。
     """
     books = lib.get("books", {})
     meta = books.get(book_id)
     if meta is None:
-        quoted = urllib.parse.quote(book_id)
-        if quoted != book_id:
-            meta = books.get(quoted)
+        for alias in legacy_keys_for(book_id):
+            meta = books.get(alias)
+            if meta is not None:
+                break
     return meta or {}
 
 
@@ -211,9 +293,9 @@ def move_to_trash(full):
         books, trash = lib["books"], lib["trash"]
         if bid in trash:
             return trash[bid]
-        alias = urllib.parse.quote(bid)
-        if alias != bid and alias in books and not os.path.isfile(os.path.join(BOOKS_DIR, alias)):
-            raise LibraryError("同一本书有冲突的历史记录，请先核对 library.json")
+        for alias in legacy_keys_for(bid):
+            if alias in books and not os.path.isfile(os.path.join(BOOKS_DIR, alias)):
+                raise LibraryError("同一本书有冲突的历史记录，请先核对 library.json")
         meta = books.pop(bid, {})
         info = {
             "title": meta.get("title", bid), "originalCategory": meta.get("category", ""),
@@ -498,4 +580,3 @@ def read_book_text(book_id, path, fmt, offset=0, limit=None, page=None):
         "source": source,
         "pageCount": meta.get("pageCount"),
     }
-
