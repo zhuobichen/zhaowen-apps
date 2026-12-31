@@ -3,7 +3,8 @@
  *
  * 过去只校验到 object 层：{}、{"items":"oops"}、{"answer":"第1题选B"} 都会被
  * 标成 done，而试卷里 paper.answers 仍是 {}。这里钉住新判据：
- * items 里至少一条「有题号且有答案」，或顶层 answer 是非空字符串。
+ * items 里至少一条「有题号且有答案」。顶层 answer 不算 —— mergeIntoPaper 只按
+ * items 累积，认它就会重现「标 done 但试卷为空」。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -109,20 +110,20 @@ test('旧形状：items 只有 answer 字段 → 仍按旧格式采纳', async (
   }
 });
 
-test('只有顶层 answer 字符串 → done（现有会话输出的兼容形状）', async () => {
+test('只有顶层 answer 字符串 → 不算完成（它不会被并入试卷）', async () => {
   const run = await runWith({ answer: '第1题选B' });
   try {
-    assert.equal(run.unit.status, UNIT_DONE);
-    const result = JSON.parse(readFileSync(run.resultPath, 'utf8'));
-    assert.equal(result.answer.answer, '第1题选B');
+    assert.equal(run.unit.status, UNIT_FAILED);
+    assert.match(run.unit.error, /没有可用答案/);
   } finally {
     run.cleanup();
   }
 });
 
-test('答案条数判据本身：items 优先，其次顶层 answer', () => {
+test('答案条数判据本身：只数能并入试卷的 items', () => {
   assert.equal(countUsableAnswers({ items: [{ id: '1', brief: 'A' }] }), 1);
   assert.equal(countUsableAnswers({ items: [{ id: '1', brief: 'A' }, { id: '2', answer: 'B' }] }), 2);
+  assert.equal(countUsableAnswers({ answer: '第1题选B' }), 0);
   assert.equal(countUsableAnswers({ answer: '  ' }), 0);
   assert.equal(countUsableAnswers({ answer: 42 }), 0);
   assert.equal(countUsableAnswers('answer'), 0);

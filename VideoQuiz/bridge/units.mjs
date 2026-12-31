@@ -113,7 +113,10 @@ function writeJsonAtomic(path, value) {
  * 只校验到「是个 object」不够：{"answer":"第1题选B"} 没有 items、
  * {"items":"oops"} 不是数组、{} 什么都没有 —— 三种都会被标成 done，
  * 而 paper.answers 仍是 {}。这里按 mergeIntoPaper 的同一套形状判定：
- * items 里至少有一条「有题号且有答案」，或顶层 answer 是非空字符串。
+ * items 里至少有一条「有题号且有答案」。
+ *
+ * 为什么不认顶层 answer：mergeIntoPaper 只按 items 累积答案，顶层 answer 一个
+ * 字都不会进 paper。认它就会重新制造同一个 bug —— 标成 done，试卷里却是空的。
  * @param {unknown} result
  * @returns {number} 可采纳的答案条数（0 = 没有可用答案）
  */
@@ -129,9 +132,7 @@ export function countUsableAnswers(result) {
     if (brief === null || brief === undefined || String(brief).trim() === '') continue;
     count += 1;
   }
-  if (count > 0) return count;
-  if (typeof result.answer === 'string' && result.answer.trim() !== '') return 1;
-  return 0;
+  return count;
 }
 
 export class UnitQueue {
@@ -491,7 +492,7 @@ export class UnitQueue {
           if (countUsableAnswers(result) === 0) {
             throw new Error(
               (result && typeof result === 'object' && !Array.isArray(result))
-                ? '结果里没有可用答案（items 为空或缺少题号/答案，顶层 answer 也为空），请重试'
+                ? '结果里没有可用答案（items 为空或缺少题号/答案；只写顶层 answer 也不会并入试卷），请重试'
                 : '结果文件无效或已不可读，请重试',
             );
           }
