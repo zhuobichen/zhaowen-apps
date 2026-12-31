@@ -31,3 +31,12 @@
   - `server/constants.py` 支持打包态：资源从 `_MEIPASS` 读，可写数据（`data/`、`books/`）放 exe 同目录（绿色版）
   - `library/files/` 的电子书不进公开仓库（用 `library/scripts/fetch-free-books.sh` 自行下载）；原 `lingtai-reader` 仓库删除
   - 原仓库的 49 个提交没有带过来，时间线以本文件为准
+- **12-31** 修掉两处会让人丢数据的缺陷（多 agent 复核 12-31 审计补丁时发现）：
+  - **旧编码 key 读不到**：旧网页端用浏览器 `encodeURIComponent` 写 `library.json` 的 key，它与 Python
+    `quote()` 对 `! ' ( ) *` 的处理不同。原先只按 `quote()` 比对，书名带括号的旧 key 既不会被合并、
+    也读不到 —— 升级后笔记和阅读进度在界面上消失，再存一次还会分裂出新键。现在两种编码都认。
+  - **回收站记录被重建**：排序首次初始化与 Agent 的分类/建笔记会给回收站里的书重建 `books` 记录，
+    导致恢复报「书架已有同名记录」、过期清理与永久删除永远失败。写入侧全部拒绝并加用户可见提示；
+    历史残留（只有 `position`/`category`/`notes` 的记录）在读取时并回回收站元数据后移除。
+  - 顺带：Agent 建笔记的 id 改用 uuid（原来同一秒同内容会撞 id）；监视器 README 的监听地址说明与实现对齐。
+  - 测试 12 → 20 项；`Lingtai.exe` 按本版重建并替换 release 资产。
