@@ -255,6 +255,11 @@ def get_book_meta(lib, book_id):
     books = lib.get("books", {})
     meta = books.get(book_id)
     if meta is None:
+        # 传进来的可能本身就是历史编码 key（旧客户端缓存的 id），先还原成书名。
+        name = decode_book_key(book_id)
+        if name is not None:
+            meta = books.get(name)
+    if meta is None:
         for alias in legacy_keys_for(book_id):
             meta = books.get(alias)
             if meta is not None:

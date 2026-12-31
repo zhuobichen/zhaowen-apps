@@ -184,6 +184,25 @@ class ShelfTests(unittest.TestCase):
                          {"title": "literal"})
         self.assertEqual(list(self.store.load_library()["books"]), [book])
 
+    def test_http_reads_old_browser_key(self):
+        """旧前端留下的编码 key：HTTP 层用裸名取进度/笔记必须能拿回旧值。"""
+        book = "深入理解计算机系统（第3版）(1).txt"
+        path = Path(self.store.BOOKS_DIR) / book
+        path.write_text("x", encoding="utf-8")
+        self.addCleanup(path.unlink)
+        self.file.write_text(
+            json.dumps({"books": {self.store.js_encode_key(book): self.meta}}, ensure_ascii=False),
+            encoding="utf-8")
+        handler = Mock()
+        for endpoint, check in (("progress", lambda d: self.assertEqual(d["progress"], 0.62)),
+                                ("notes", lambda d: self.assertEqual(
+                                    [n["id"] for n in d["notes"]], ["n"]))):
+            handler.reset_mock()
+            self.routes.Handler._api_get(handler,
+                                         ["api", "books", quote(book, safe=""), endpoint], None)
+            self.assertEqual(handler._json.call_args.args[0], 200)
+            check(handler._json.call_args.args[1])
+
     # ---- 回收站与书架的互斥不变量 -------------------------------------------
 
     def test_restore_survives_a_shelf_residue_record(self):
