@@ -8,12 +8,14 @@ import re
 import html as html_mod
 import zipfile
 import urllib.parse
+import tempfile
+from threading import RLock
 
 from .constants import *
 from . import textcache
 
 __all__ = [
-    "load_library", "save_library", "load_ai_config", "save_ai_config",
+    "LibraryError", "move_to_trash", "load_library", "save_library", "load_ai_config", "save_ai_config",
     "scan_books", "_format_size", "book_path", "get_all_categories",
     "TRASH_RETENTION_SECONDS", "clean_expired_trash", "restore_from_trash",
     "permanently_delete_from_trash", "extract_book_text", "get_book_meta",
@@ -23,28 +25,82 @@ __all__ = [
 # --------------------------------------------------------------------------- #
 #  数据层
 # --------------------------------------------------------------------------- #
-def load_library():
-    if not os.path.exists(LIBRARY_FILE):
-        return {"books": {}, "trash": {}}
-    try:
-        with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return {"books": {}, "trash": {}}
-    # 确保必要字段存在 (兼容旧版 library.json)
-    if "books" not in data:
-        data["books"] = {}
-    # trash: {book_id: {"title": str, "deletedAt": timestamp, "originalCategory": str, "path": str}}
-    if "trash" not in data:
-        data["trash"] = {}
+class LibraryError(ValueError):
+    """Invalid or stale shelf. A write must never treat this as an empty shelf."""
+
+
+class _Shelf(dict):
+    # This attribute stays out of the persisted JSON and API response.
+    source = None
+
+
+_shelf_lock = RLock()
+
+
+def _validate(data):
+    if not isinstance(data, dict):
+        raise LibraryError("书架格式异常，请先备份并检查 library.json")
+    for key in ("books", "trash"):
+        items = data.setdefault(key, {})
+        if not isinstance(items, dict) or not all(isinstance(v, dict) for v in items.values()):
+            raise LibraryError("书架记录损坏，请先备份并检查 library.json")
     return data
 
 
+def _normalize_book_keys(books):
+    # Older web clients used URL-encoded keys. Only fold an alias when the
+    # matching raw file exists and a distinct literal filename does not.
+    for key in list(books):
+        if "%" not in key:
+            continue
+        name = urllib.parse.unquote(key)
+        if (name == key or name != os.path.basename(name) or "\x00" in name
+                or urllib.parse.quote(name) != key
+                or not os.path.isfile(os.path.join(BOOKS_DIR, name))
+                or os.path.exists(os.path.join(BOOKS_DIR, key))):
+            continue
+        current = books.get(name, {})
+        old = books[key]
+        if any(current[k] != old[k] for k in current.keys() & old.keys()):
+            continue  # conflicting records need human review
+        books[name] = {**old, **current}
+        del books[key]
+
+
+def load_library():
+    with _shelf_lock:
+        try:
+            with open(LIBRARY_FILE, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return _Shelf(books={}, trash={})
+        try:
+            shelf = _Shelf(_validate(json.loads(raw)))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise LibraryError("书架文件无法读取，请先备份并检查 library.json") from exc
+        _normalize_book_keys(shelf["books"])
+        shelf.source = raw
+        return shelf
+
+
 def save_library(data):
-    tmp = LIBRARY_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, LIBRARY_FILE)
+    with _shelf_lock:
+        current = load_library()
+        if isinstance(data, _Shelf) and current.source != data.source:
+            raise LibraryError("书架已有更新，请刷新后重试")
+        raw = json.dumps(_validate(data), ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        fd, temp = tempfile.mkstemp(dir=os.path.dirname(LIBRARY_FILE), prefix=".shelf-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, LIBRARY_FILE)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        if isinstance(data, _Shelf):
+            data.source = raw
 
 
 def load_ai_config():
@@ -142,64 +198,110 @@ def get_all_categories():
 TRASH_RETENTION_SECONDS = 30 * 86400  # 回收站保留 30 天
 
 
-def clean_expired_trash():
-    """清理超过 30 天的回收站项目 (永久删除文件并移出 trash)"""
-    lib = load_library()
-    trash = lib.get("trash", {})
-    if not trash:
-        return []
-    now = int(time.time())
-    expired = []
-    for bid, info in list(trash.items()):
-        if now - info.get("deletedAt", 0) > TRASH_RETENTION_SECONDS:
-            # 永久删除文件
-            try:
-                p = info.get("path", "")
-                if p and os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
-            trash.pop(bid, None)
-            expired.append(bid)
-    if expired:
+def _identity(path):
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
+def move_to_trash(full):
+    """One path for the UI and the agent. Keep all metadata, including notes."""
+    bid = os.path.basename(full)
+    with _shelf_lock:
+        lib = load_library()
+        books, trash = lib["books"], lib["trash"]
+        if bid in trash:
+            return trash[bid]
+        alias = urllib.parse.quote(bid)
+        if alias != bid and alias in books and not os.path.isfile(os.path.join(BOOKS_DIR, alias)):
+            raise LibraryError("同一本书有冲突的历史记录，请先核对 library.json")
+        meta = books.pop(bid, {})
+        info = {
+            "title": meta.get("title", bid), "originalCategory": meta.get("category", ""),
+            "deletedAt": int(time.time()), "path": full, "metadata": meta,
+            "fileIdentity": _identity(full),
+        }
+        trash[bid] = info
         save_library(lib)
-    return expired
+        return info
+
+
+def _remove_trashed(book_id, info, *, automatic=False):
+    """Only detach the entry after its own file was removed successfully."""
+    if ("\x00" in book_id or os.path.basename(book_id) != book_id
+            or os.path.splitext(book_id)[1].lower() not in SUPPORTED_EXT):
+        return False
+    path = os.path.join(BOOKS_DIR, book_id)
+    if info.get("path") != path or os.path.islink(path):
+        return False
+    expected = info.get("fileIdentity")
+    if automatic and expected is None:
+        return False  # legacy entries require a manual decision
+    try:
+        if not os.path.isfile(path) or (expected is not None and expected != _identity(path)):
+            return False
+        os.remove(path)
+    except OSError:
+        return False
+    return True
+
+
+def clean_expired_trash():
+    with _shelf_lock:
+        lib = load_library()
+        trash = lib["trash"]
+        now = int(time.time())
+        expired = []
+        for bid, info in list(trash.items()):
+            deleted = info.get("deletedAt")
+            if type(deleted) not in (int, float) or not 0 < deleted < now - TRASH_RETENTION_SECONDS:
+                continue
+            if bid in lib["books"]:
+                continue
+            if _remove_trashed(bid, info, automatic=True):
+                trash.pop(bid)
+                expired.append(bid)
+        if expired:
+            save_library(lib)
+        return expired
 
 
 def restore_from_trash(book_id):
-    """从回收站恢复一本书到书架, 返回 (info, error)"""
-    lib = load_library()
-    trash = lib.get("trash", {})
-    if book_id not in trash:
-        return None, "not in trash"
-    info = trash.pop(book_id)
-    # 恢复到 books (用原始文件名作 key, 与 scan_books 返回的 id 一致)
-    books = lib.setdefault("books", {})
-    books[book_id] = {
-        "progress": info.get("progress", 0),
-        "category": info.get("originalCategory", ""),
-    }
-    # 保留原有元数据 (标题/作者/封面等) 若存在则不覆盖
-    save_library(lib)
-    return info, None
+    with _shelf_lock:
+        lib = load_library()
+        info = lib["trash"].get(book_id)
+        if info is None:
+            return None, "not in trash"
+        if book_id in lib["books"]:
+            return None, "书架已有同名记录，请先核对"
+        path = os.path.join(BOOKS_DIR, book_id)
+        if os.path.basename(book_id) != book_id or not os.path.isfile(path):
+            return None, "找不到原书文件，请先恢复文件"
+        meta = info.get("metadata")
+        if meta is None:
+            # Older entries only kept some fields. Restore every field available.
+            meta = {k: v for k, v in info.items()
+                    if k not in ("path", "deletedAt", "originalCategory", "fileIdentity")}
+            meta.setdefault("category", info.get("originalCategory", ""))
+            meta.setdefault("progress", 0)
+        if not isinstance(meta, dict):
+            return None, "回收站记录格式异常"
+        lib["books"][book_id] = meta
+        lib["trash"].pop(book_id)
+        save_library(lib)
+        return info, None
 
 
 def permanently_delete_from_trash(book_id):
-    """永久删除回收站中的一本书 (删除文件并移出 trash), 返回 (info, error)"""
-    lib = load_library()
-    trash = lib.get("trash", {})
-    if book_id not in trash:
-        return None, "not in trash"
-    info = trash.pop(book_id)
-    # 永久删除文件
-    try:
-        p = info.get("path", "")
-        if p and os.path.exists(p):
-            os.remove(p)
-    except Exception:
-        pass
-    save_library(lib)
-    return info, None
+    with _shelf_lock:
+        lib = load_library()
+        info = lib["trash"].get(book_id)
+        if info is None:
+            return None, "not in trash"
+        if book_id in lib["books"] or not _remove_trashed(book_id, info):
+            return None, "书籍状态已变化或无法删除，回收站记录已保留"
+        lib["trash"].pop(book_id)
+        save_library(lib)
+        return info, None
 
 
 # --------------------------------------------------------------------------- #

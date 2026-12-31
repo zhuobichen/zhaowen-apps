@@ -16,6 +16,12 @@ jobs:
         working-directory: dsh-session-monitor/android
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check session monitor before Android setup
+        working-directory: dsh-session-monitor
+        run: npm test
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

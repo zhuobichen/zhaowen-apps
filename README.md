@@ -1,12 +1,12 @@
 # App 与软件
 
-自用的 App 与桌面软件合集。每个作品一个子目录，各自独立构建——不限平台，Android、桌面、Web 都可以放这里。目前是两个 Android App + 一个 Windows 桌面软件。
+自用的 App 与桌面软件合集。每个作品一个子目录，各自独立构建——不限平台，Android、桌面、Web 都可以放这里。包括 MapMate、卷灵、灵台和会话监视器。
 
 | App | 说明 | 技术栈 | 状态 |
 |---|---|---|---|
 | [MapMate](MapMate/) | 会说话的手机地图：高德地图 + DeepSeek Agent，主打骑行导航与记录 | Java · Material3 · 高德 SDK 10.0 · DeepSeek API | 自用可用 |
 | [卷灵 / JuanLing](VideoQuiz/) | 拍试卷录像或照片 → 交给自己的电脑识别解题 → 答案直接回传手机（默认 txt） | Java · Material3 · 本地 DSH 桥接 · CUDA OCR · 判定模型 | v4.5 |
-| [灵台 / Lingtai](Lingtai/) | 纯本地电子书阅读器：书架 · 阅读 · 笔记 · AI 助手，内置书库，中文 PDF 全文提取 | Python 标准库 · 原生 JS · PyMuPDF · PyInstaller | 桌面版 v1.0 |
+| [灵台 / Lingtai](Lingtai/) | 本地书架与电子书阅读器：书架 · 阅读 · 笔记 · AI 助手，内置书库，中文 PDF 全文提取 | Python 标准库 · 原生 JS · PyMuPDF · PyInstaller | 桌面版 v1.0 |
 | [会话监视器](dsh-session-monitor/) | 观察 DSH 与 Codex 会话：运行中 / 最近完成，完成时手机通知；手机可看纯文字历史并给对应会话发消息 | Java · Material3 · Node 本地服务 · 局域网/Tailscale | v0.2.1 |
 
 ## 下载
@@ -26,7 +26,7 @@ APK 与 Windows 桌面版 `Lingtai.exe` 都在 [Releases](https://github.com/zhu
 >
 > MapMate 则需要在 App 内填 DeepSeek Key（或自建小智服务端），以及高德 Key。
 
-## 两个 App 的形态不一样
+## MapMate 与卷灵的运行条件
 
 | | MapMate | 卷灵 |
 | --- | --- | --- |
@@ -52,7 +52,7 @@ zhaowen-apps/
 │   ├── 局部资料/             # 本机试题与作答整理（不进版本库）
 │   ├── dist/                 # 构建产物（不进版本库）
 │   └── README.md             # 架构、流程、版本记录
-├── Lingtai/                  # 灵台：纯本地电子书阅读器（桌面版）
+├── Lingtai/                  # 灵台：本地书架与电子书阅读器（桌面版）
 │   ├── desktop.py            # 桌面启动器：起本地服务 + 打开应用窗口
 │   ├── build.py              # 构建 Lingtai.exe（PyInstaller）
 │   ├── server/  static/      # 后端（Python 标准库）+ 前端（原生 JS）
@@ -60,13 +60,14 @@ zhaowen-apps/
 │   ├── dist/                 # 构建产物（不进版本库）
 │   ├── HISTORY.md            # 原 lingtai-reader 仓库的历史时间线
 │   └── README.md             # 功能、运行、构建
+├── dsh-session-monitor/      # DSH、Codex 会话监视与手机消息
 ├── emuhome/                  # 模拟器工作目录
 └── README.md                 # 本文件
 ```
 
 ## 构建
 
-两个 Android 项目都用 JDK 21 + Android SDK 35 + Gradle 8.9：
+下列 MapMate 和卷灵的构建示例使用 JDK 21 + Android SDK 35 + Gradle 8.9：
 
 ```bat
 set JAVA_HOME=D:\Tools\jdk-21.0.12.1+1

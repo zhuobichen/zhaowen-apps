@@ -13,12 +13,12 @@
   <img alt="后端" src="https://img.shields.io/badge/后端-Python_标准库-green?style=flat-square&color=6B8E5A">
   <img alt="前端" src="https://img.shields.io/badge/前端-原生_JS_ESM-orange?style=flat-square&color=B5651D">
   <img alt="依赖" src="https://img.shields.io/badge/第三方依赖-可选-blue?style=flat-square&color=5B7C5A">
-  <img alt="数据" src="https://img.shields.io/badge/数据-纯本地_不出站-success?style=flat-square&color=4A6B4A">
+  <img alt="数据" src="https://img.shields.io/badge/数据-书架本地存储-success?style=flat-square&color=4A6B4A">
 </p>
 
 ---
 
-一个纯本地运行的电子书阅读器。书架、阅读、笔记与 AI 助手融为一体，所有数据留在你的电脑上，不依赖任何云服务。
+灵台在本机保存书架、阅读进度和笔记。桌面程序和独立服务默认只监听 `127.0.0.1`。使用远程 AI 时，问题、阅读上下文与选取的正文可能发往配置的服务。联网搜索和下载会访问外部站点。
 
 ## 下载与运行
 
@@ -36,7 +36,7 @@
 ### 书架
 - 支持 **PDF / EPUB / TXT / CBZ** 等格式，拖拽即可导入
 - 分类管理：侧栏分类、拖拽归类、自定义排序
-- 回收站：移出书架后 30 天内可恢复
+- 回收站：新移入的书籍连同批注和进度保留 30 天。缺少文件标识的旧记录、文件发生变化或删除失败时会保留记录，请人工核查。旧版已丢失的信息无法自动恢复。
 - 笔记中心：跨书聚合所有笔记，点击跳转回原文
 - **书库**：内置藏书目录 `library/`（原 ebook-library 仓库已并入），一键导入书架；
   也可在设置中指向任意外部书库目录
@@ -172,3 +172,8 @@ Lingtai/
 ## 许可
 
 本项目仅供个人学习使用。
+
+
+### 书架复测
+
+在 Lingtai 目录执行 `python -m unittest discover -s tests`。测试仅使用临时服务副本及合成书籍，模拟文件删除失败。若提示 `library.json` 损坏，请先备份 `data/` 和 `books/`，再核对历史备份。并发保存冲突时先刷新书架并检查原笔记是否存在。

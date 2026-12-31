@@ -18,7 +18,7 @@ def main():
             port = int(sys.argv[1])
         except ValueError:
             pass
-    srv = Server(("0.0.0.0", port), Handler)
+    srv = Server(("127.0.0.1", port), Handler)
     print(f"书架阅读器已启动:  http://localhost:{port}")
     print(f"书籍目录: {BOOKS_DIR}")
     print("按 Ctrl+C 停止")

@@ -989,19 +989,8 @@ def _tool_delete_book(args, context):
     full = book_path(bid)
     if not full:
         return make_tool_result(False, error="找不到这本书: {}".format(bid), retryable=False)
-    lib = load_library()
-    meta = get_book_meta(lib, bid)
-    title = meta.get("title", bid)
-    # 软删除: 移入回收站, 不删除文件
-    trash = lib.setdefault("trash", {})
-    trash[bid] = {
-        "title": title,
-        "deletedAt": int(time.time()),
-        "originalCategory": meta.get("category", ""),
-        "path": full,
-    }
-    lib.get("books", {}).pop(bid, None)
-    save_library(lib)
+    bid = os.path.basename(full)
+    title = move_to_trash(full)["title"]
     return make_tool_result(True, data={
         "bookId": bid,
         "title": title,
@@ -1019,6 +1008,8 @@ def _tool_list_trash(args, context):
     data = []
     for bid, info in trash.items():
         deleted_at = info.get("deletedAt", 0)
+        if type(deleted_at) not in (int, float):
+            deleted_at = 0
         age = now - deleted_at
         remain = max(0, TRASH_RETENTION_SECONDS - age)
         # 剩余天数 (向上取整)
@@ -1046,7 +1037,8 @@ def _tool_restore_book(args, context):
         return make_tool_result(False, error="book_id 不能为空", retryable=False)
     info, err = restore_from_trash(bid)
     if err:
-        return make_tool_result(False, error="《{}》不在回收站中".format(bid), retryable=False)
+        message = "《{}》不在回收站中".format(bid) if err == "not in trash" else err
+        return make_tool_result(False, error=message, retryable=False)
     title = info.get("title", bid)
     return make_tool_result(True, data={
         "bookId": bid,
@@ -1062,7 +1054,8 @@ def _tool_delete_book_permanent(args, context):
         return make_tool_result(False, error="book_id 不能为空", retryable=False)
     info, err = permanently_delete_from_trash(bid)
     if err:
-        return make_tool_result(False, error="《{}》不在回收站中".format(bid), retryable=False)
+        message = "《{}》不在回收站中".format(bid) if err == "not in trash" else err
+        return make_tool_result(False, error=message, retryable=False)
     title = info.get("title", bid)
     return make_tool_result(True, data={
         "bookId": bid,

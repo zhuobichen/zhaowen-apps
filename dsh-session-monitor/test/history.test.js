@@ -174,6 +174,7 @@ test('Codex 监控：解析 task 状态与用时，历史只含用户/助手文�
     assert.equal(third.snapshot.running.length, 0)
     assert.equal(third.snapshot.completed.length, 1)
     assert.equal(third.completions.length, 1)
+    assert.equal(third.completions[0].workspace, 'codex-demo')
     assert.equal(third.completions[0].durationMs, 30000)
 
     const hist = readCodexHistory({ codexRoot: root, sessionId: id, limit: 10 })

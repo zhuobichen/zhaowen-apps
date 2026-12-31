@@ -91,7 +91,7 @@ def main():
     if port is None:
         port = _find_port()
 
-    srv = Server(("0.0.0.0", port), Handler)
+    srv = Server(("127.0.0.1", port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:{}/".format(port)
 

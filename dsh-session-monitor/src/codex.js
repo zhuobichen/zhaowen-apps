@@ -12,6 +12,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { basenameOf } from './monitor.js'
 
 export function codexHome() {
   if (process.env.CODEX_HOME) return process.env.CODEX_HOME
@@ -302,7 +303,7 @@ export class CodexScanner {
       source: 'codex',
       sessionId: rec.sessionId,
       title: rec.title || '未命名会话',
-      workspace: path.basename(rec.cwd || ''),
+      workspace: basenameOf(rec.cwd),
       cwd: rec.cwd,
       endedAt: end.at,
       durationMs: end.durationMs,
@@ -360,7 +361,7 @@ export class CodexScanner {
         source: 'codex',
         sessionId: rec.sessionId,
         title: rec.title || '未命名会话',
-        workspace: path.basename(rec.cwd || ''),
+        workspace: basenameOf(rec.cwd),
         cwd: rec.cwd,
         lastActivityAt: rec.lastActivityAt || rec.mtimeMs,
       }

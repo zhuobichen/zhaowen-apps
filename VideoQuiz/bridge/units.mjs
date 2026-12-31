@@ -177,22 +177,19 @@ export class UnitQueue {
     }
     try {
       const parsed = JSON.parse(readFileSync(this.statePath, 'utf8'));
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.units !== 'object' || parsed.units === null) {
-        return {
-          version: 1,
-          mode: this.initialMode ?? DEFAULT_MODE,
-          taskMode: this.initialTaskMode ?? DEFAULT_TASK_MODE,
-          units: {},
-        };
+      if (!parsed || !parsed.units || typeof parsed.units !== 'object' || Array.isArray(parsed.units)
+          || !Object.entries(parsed.units).every(([hash, unit]) => unit && unit.hash === hash)) {
+        throw new SyntaxError('invalid unit queue');
       }
       return {
         ...parsed,
         mode: normalizeMode(parsed.mode, this.initialMode ?? DEFAULT_MODE),
         taskMode: normalizeTaskMode(parsed.taskMode, this.initialTaskMode ?? DEFAULT_TASK_MODE),
       };
-    } catch {
-      // 状态损坏时不要整个队列瘫痪：留个备份，从空队列继续
-      try { renameSync(this.statePath, `${this.statePath}.corrupt-${Date.now()}`); } catch {}
+    } catch (error) {
+      // Only reset after a successful backup. Never treat a read error as an empty queue.
+      if (!(error instanceof SyntaxError)) throw error;
+      renameSync(this.statePath, this.statePath + '.corrupt-' + Date.now());
       return {
         version: 1,
         mode: this.initialMode ?? DEFAULT_MODE,
@@ -224,6 +221,13 @@ export class UnitQueue {
     if (!existsSync(path)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+          || (parsed.paperId != null && String(parsed.paperId) !== id)
+          || ['units', 'notes'].some(key => key in parsed && !Array.isArray(parsed[key]))
+          || ['answers', 'details'].some(key => key in parsed &&
+            (!parsed[key] || typeof parsed[key] !== 'object' || Array.isArray(parsed[key])))) {
+        throw new SyntaxError('invalid paper data');
+      }
       return {
         paperId: id,
         title: typeof parsed.title === 'string' && parsed.title.trim() !== '' ? parsed.title : null,
@@ -234,8 +238,8 @@ export class UnitQueue {
         details: parsed.details && typeof parsed.details === 'object' ? parsed.details : {},
         notes: Array.isArray(parsed.notes) ? parsed.notes : [],
       };
-    } catch {
-      return empty;
+    } catch (cause) {
+      throw new Error('无法读取试卷，已保留原文件，请检查后重试', { cause });
     }
   }
 
@@ -309,12 +313,15 @@ export class UnitQueue {
       // 新格式：brief 只放答案本身，detail 放解析。旧格式只有 answer，兼容之。
       const brief = item.brief ?? item.answer ?? null;
       const detail = item.detail ?? (item.brief !== undefined ? item.answer : null) ?? null;
+      if (brief == null || String(brief).trim() === '') continue;
+      if (paper.answers[id] !== brief) delete paper.details[id];
       paper.answers[id] = brief;
       if (detail !== null && detail !== undefined && String(detail).trim() !== '') {
         paper.details[id] = String(detail);
       }
     }
     if (result?.notes) {
+      paper.notes = paper.notes.filter(note => note?.hash !== unit.hash);
       paper.notes.push({ hash: unit.hash, notes: String(result.notes).slice(0, 2000) });
     }
 
@@ -331,8 +338,11 @@ export class UnitQueue {
     const key = String(paperId || DEFAULT_PAPER_ID);
     const prev = this.paperChains.get(key) ?? Promise.resolve();
     const next = prev.then(fn, fn);
-    this.paperChains.set(key, next.catch(() => {}));
-    return next;
+    const tail = next.then(() => {}, () => {});
+    this.paperChains.set(key, tail);
+    return next.finally(() => {
+      if (this.paperChains.get(key) === tail) this.paperChains.delete(key);
+    });
   }
 
   /**
@@ -423,9 +433,8 @@ export class UnitQueue {
       unit.status = UNIT_RUNNING;
       unit.startedAt = new Date().toISOString();
       unit.attempts = (unit.attempts ?? 0) + 1;
-      this.save();
-
       try {
+        this.save();
         // 把「同一套试卷的上下文」交给 dispatch：
         // 会话据此知道自己是第几段、前面已经出了哪些答案，避免重复识别与自相矛盾。
         const paper = this.readPaper(pid);
@@ -446,10 +455,12 @@ export class UnitQueue {
           throw new Error(`等待结果超时（${Math.round(this.resultTimeoutMs / 1000)}s 内没等到 answer.json）`);
         }
 
-        unit.status = UNIT_DONE;
+        const result = this.collectResult(unit);
+        if (this.isFinished && (!result || typeof result !== 'object' || Array.isArray(result))) {
+          throw new Error('结果文件无效或已不可读，请重试');
+        }
         unit.finishedAt = new Date().toISOString();
         unit.error = null;
-        const result = this.collectResult(unit);
         const resultPath = join(this.dirFor(hash), 'result.json');
         writeJsonAtomic(resultPath, {
           hash,
@@ -464,6 +475,7 @@ export class UnitQueue {
 
         // 并入试卷累积：同一套试卷的已出答案在这里汇合
         this.mergeIntoPaper(unit, result);
+        unit.status = UNIT_DONE;
       } catch (error) {
         unit.status = UNIT_FAILED;
         unit.finishedAt = new Date().toISOString();

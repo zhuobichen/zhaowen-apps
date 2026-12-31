@@ -3,6 +3,7 @@
 import os
 import json
 import time
+import uuid
 import re
 import mimetypes
 import urllib.parse
@@ -19,6 +20,13 @@ from . import library
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
     server_version = "ShelfReader/2.0"
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except LibraryError as exc:
+            self.close_connection = True
+            self._json(409, {"error": str(exc)})
 
     def _send(self, code, body=b"", ctype="application/json; charset=utf-8", headers=None):
         self.send_response(code)
@@ -306,8 +314,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # /api/books/<id>/progress
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "books" and parts[3] == "progress":
-            lib = load_library().get("books", {})
-            meta = lib.get(parts[2], {})
+            meta = get_book_meta(load_library(), urllib.parse.unquote(parts[2]))
             return self._json(200, {
                 "progress": meta.get("progress", 0),
                 "cfi": meta.get("cfi"),
@@ -317,8 +324,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # /api/books/<id>/notes
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "books" and parts[3] == "notes":
-            lib = load_library().get("books", {})
-            meta = lib.get(parts[2], {})
+            meta = get_book_meta(load_library(), urllib.parse.unquote(parts[2]))
             notes = meta.get("notes", [])
             notes.sort(key=lambda n: n.get("createdAt", 0))
             return self._json(200, {"notes": notes})
@@ -373,6 +379,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "bad json"})
         cat = payload.get("category", "").strip()
         lib = load_library()
+        book_id = urllib.parse.unquote(book_id)
+        if book_id in lib["trash"]:
+            return self._json(409, {"error": "书已移入回收站，请先恢复"})
         meta = lib.setdefault("books", {}).setdefault(book_id, {})
         meta["category"] = cat
         cats = lib.setdefault("categories", [])
@@ -386,24 +395,7 @@ class Handler(BaseHTTPRequestHandler):
         full = book_path(book_id)
         if not full:
             return self._json(404, {"error": "book not found"})
-        # book_id 来自 URL 路径, 可能是 URL 编码的; 统一解码为原始文件名
-        decoded = urllib.parse.unquote(book_id)
-        lib = load_library()
-        books = lib.get("books", {})
-        # library.json 中 key 可能是原始文件名或 URL 编码, 两种都尝试
-        meta = books.get(decoded) or books.get(book_id) or {}
-        title = meta.get("title", decoded)
-        # 移入回收站, 不删除文件; trash key 用原始文件名 (与 scan_books 返回的 id 一致)
-        trash = lib.setdefault("trash", {})
-        trash[decoded] = {
-            "title": title,
-            "deletedAt": int(time.time()),
-            "originalCategory": meta.get("category", ""),
-            "path": full,
-        }
-        books.pop(decoded, None)
-        books.pop(book_id, None)
-        save_library(lib)
+        title = move_to_trash(full)["title"]
         self._json(200, {"ok": True, "title": title, "message": "已移入回收站"})
 
     # ---- 回收站 API ----
@@ -416,6 +408,8 @@ class Handler(BaseHTTPRequestHandler):
         items = []
         for bid, info in trash.items():
             deleted_at = info.get("deletedAt", 0)
+            if type(deleted_at) not in (int, float):
+                deleted_at = 0
             age = now - deleted_at
             # 剩余保留时间 (秒), 不少于 0
             remain = max(0, TRASH_RETENTION_SECONDS - age)
@@ -446,6 +440,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "book_id required"})
         info, err = restore_from_trash(book_id)
         if err:
+            if err != "not in trash":
+                return self._json(409, {"error": err})
             return self._json(404, {"error": "该书不在回收站中"})
         return self._json(200, {
             "ok": True,
@@ -468,6 +464,8 @@ class Handler(BaseHTTPRequestHandler):
         """永久删除回收站中的一本书 (删除文件 + 移出 trash)"""
         info, err = permanently_delete_from_trash(book_id)
         if err:
+            if err != "not in trash":
+                return self._json(409, {"error": err})
             return self._json(404, {"error": "该书不在回收站中"})
         return self._json(200, {
             "ok": True,
@@ -908,6 +906,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": "bad json"})
         lib = load_library()
+        book_id = urllib.parse.unquote(book_id)
+        if book_id in lib["trash"]:
+            return self._json(409, {"error": "书已移入回收站，请先恢复"})
         meta = lib.setdefault("books", {}).setdefault(book_id, {})
         meta["progress"] = float(payload.get("progress", 0))
         if payload.get("cfi") is not None:
@@ -928,6 +929,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": "bad json"})
         lib = load_library()
+        book_id = urllib.parse.unquote(book_id)
+        if book_id in lib["trash"]:
+            return self._json(409, {"error": "书已移入回收站，请先恢复"})
         meta = lib.setdefault("books", {}).setdefault(book_id, {})
         for k in ("title", "author", "cover", "category"):
             if k in payload:
@@ -940,7 +944,13 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self._read_body().decode("utf-8"))
         except Exception:
             return self._json(400, {"error": "bad json"})
-        save_library(payload)
+        if not isinstance(payload, dict) or not isinstance(payload.get("books"), dict):
+            return self._json(400, {"error": "invalid shelf"})
+        current = load_library()
+        if payload.get("trash", current["trash"]) != current["trash"]:
+            return self._json(409, {"error": "请通过回收站管理已移除的书籍"})
+        current.update(payload)
+        save_library(current)
         self._json(200, {"ok": True})
 
     def _api_notes(self, book_id):
@@ -951,6 +961,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": "bad json"})
         lib = load_library()
+        book_id = urllib.parse.unquote(book_id)
+        if book_id in lib["trash"]:
+            return self._json(409, {"error": "书已移入回收站，请先恢复"})
         meta = lib.setdefault("books", {}).setdefault(book_id, {})
         notes = meta.setdefault("notes", [])
         now = int(time.time())
@@ -959,7 +972,7 @@ class Handler(BaseHTTPRequestHandler):
             note_id = payload.get("id")
             meta["notes"] = [n for n in notes if n.get("id") != note_id]
         else:
-            note_id = payload.get("id") or f"note-{now}-{id(payload) & 0xffff}"
+            note_id = payload.get("id") or "note-" + uuid.uuid4().hex
             existing = None
             for n in notes:
                 if n.get("id") == note_id:
@@ -983,13 +996,14 @@ class Handler(BaseHTTPRequestHandler):
     def _api_all_notes(self):
         """聚合所有书的笔记, 返回 [{bookId, bookTitle, bookFormat, category, note}]"""
         lib = load_library()
-        books_meta = lib.get("books", {})
         # 扫描书架上的所有书
         all_books = scan_books()
         result = []
         for b in all_books:
             bid = b["id"]
-            meta = books_meta.get(bid, {})
+            if bid in lib["trash"]:
+                continue
+            meta = get_book_meta(lib, bid)
             notes = meta.get("notes", [])
             for n in notes:
                 result.append({
