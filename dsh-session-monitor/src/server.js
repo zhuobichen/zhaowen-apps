@@ -500,10 +500,10 @@ export function createHttpServer(token, version = '0.0.0') {
     }
 
     // ---- 静态文件（仅本机窗口） ----
-    if (method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/app.js' || url.pathname === '/style.css' || url.pathname === '/icon.png')) {
+    if (method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/app.js' || url.pathname === '/style.css' || url.pathname === '/icon.png' || url.pathname === '/favicon.ico')) {
       if (!requireLocal()) return
-      const file = url.pathname === '/icon.png'
-        ? path.join(APP_DIR, 'assets', 'icon.png')
+      const file = url.pathname === '/icon.png' || url.pathname === '/favicon.ico'
+        ? path.join(APP_DIR, 'assets', url.pathname === '/icon.png' ? 'icon.png' : 'favicon.ico')
         : path.join(RENDERER_DIR, url.pathname === '/' || url.pathname === '/index.html' ? 'index.html' : url.pathname.slice(1))
       serveFile(res, file)
       return

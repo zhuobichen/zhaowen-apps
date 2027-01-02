@@ -453,7 +453,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         DshApi.Progress p = progress;
         String label = p.label == null || p.label.isEmpty() ? (p.running ? "运行中…" : "空闲") : p.label;
         progressLabel.setText((p.running ? "● " : "○ ") + label);
-        progressLabel.setTextColor(getColor(p.running ? R.color.accent : R.color.ink2));
+        progressLabel.setTextColor(getColor(p.running ? R.color.teal : R.color.ink2));
         progressMeta.setText(buildProgressMeta(p));
     }
 
@@ -559,7 +559,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         if (m.at > 0 && !m.pending) label += " · " + fmt.format(new Date(m.at));
         who.setText(label);
         who.setTextColor(getColor(R.color.ink3));
-        who.setTextSize(11);
+        who.setTextSize(13);
         who.setGravity(mine ? Gravity.END : Gravity.START);
         wrap.addView(who);
 
@@ -568,9 +568,10 @@ public class SessionDetailActivity extends AppCompatActivity {
         TextView body = new TextView(this);
         CharSequence rendered = MarkdownRenderer.render(this, m.text);
         body.setText(rendered);
-        body.setTextSize(14.5f);
+        body.setTextSize(16);
         body.setTextColor(getColor(R.color.ink));
-        body.setLineSpacing(dp(2), 1.08f);
+        // Match the 1.55 em baseline distance at the current font scale.
+        body.setLineSpacing(Math.max(0f, body.getTextSize() * 1.55f - body.getPaint().getFontSpacing()), 1f);
         // 只有真的含链接时才启用 LinkMovementMethod，避免普通气泡抢走 ScrollView 的拖动手势
         if (rendered instanceof android.text.Spanned
                 && ((android.text.Spanned) rendered).getSpans(0, rendered.length(), android.text.style.ClickableSpan.class).length > 0) {

@@ -15,4 +15,7 @@
     <color name="warn">#D9A94E</color>
     <color name="warnSoft">#342B1A</color>
     <color name="bad">#D97F72</color>
+    <color name="action">#F0A97F</color>
+    <color name="onAction">#231D15</color>
+    <color name="syncBackground">#22352D</color>
 </resources>

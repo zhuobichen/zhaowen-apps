@@ -7,6 +7,7 @@ import { DeviceStore, rolePermissions } from '../src/devices.js'
 import { ReceiptStore } from '../src/receipts.js'
 import { CompletionFeed } from '../src/completions.js'
 import { readCodexHistory } from '../src/history.js'
+import { createHttpServer } from '../src/server.js'
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-sec-'))
@@ -134,4 +135,44 @@ test('Codex 历史：分页游标是绝对字节偏移，稳定且跨页不重�
   assert.deepEqual(after.messages.slice(0, 12).map((m) => m.seq), full.messages.map((m) => m.seq))
   // 带 msgId 时 id 用 msgId，否则用稳定字节偏移
   assert.ok(full.messages.every((m) => m.id === 'codex:off:' + m.seq || m.id.startsWith('codex:')))
+})
+
+test('本机窗口图标：使用首页会话后可读取 PNG 和多尺寸 ICO，匿名请求被拒绝', async (t) => {
+  const token = 'local-test-window'
+  const server = createHttpServer(token)
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => server.close())
+  const base = 'http://127.0.0.1:' + server.address().port
+  const page = await fetch(base + '/?t=' + token)
+  assert.equal(page.status, 200)
+  const cookie = page.headers.get('set-cookie').split(';')[0]
+  const html = await page.text()
+  assert.match(html, /href="\/favicon\.ico/)
+  assert.match(html, /src="\/icon\.png"/)
+  for (const [path, type] of [['/favicon.ico?v=1', 'image/x-icon'], ['/icon.png', 'image/png']]) {
+    const anonymous = await fetch(base + path)
+    assert.equal(anonymous.status, 401)
+    await anonymous.text()
+    const res = await fetch(base + path, { headers: { cookie } })
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('content-type'), type)
+    const data = Buffer.from(await res.arrayBuffer())
+    if (type === 'image/png') {
+      assert.equal(data.toString('hex', 0, 8), '89504e470d0a1a0a')
+      continue
+    }
+    assert.equal(data.readUInt32LE(0), 0x00010000)
+    const count = data.readUInt16LE(4)
+    const sizes = []
+    for (let index = 0; index < count; index++) {
+      const offset = 6 + index * 16
+      assert.equal(data[offset], data[offset + 1])
+      sizes.push(data[offset] || 256)
+      assert.ok(data.readUInt32LE(offset + 8) + data.readUInt32LE(offset + 12) <= data.length)
+    }
+    assert.deepEqual(sizes.sort((a, b) => a - b), [16, 20, 24, 32, 48, 64, 128, 256])
+  }
 })

@@ -42,7 +42,7 @@
                 android:ellipsize="end"
                 android:singleLine="true"
                 android:textColor="@color/ink"
-                android:textSize="16sp"
+                android:textSize="18sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -53,7 +53,7 @@
                 android:ellipsize="end"
                 android:singleLine="true"
                 android:textColor="@color/ink3"
-                android:textSize="11sp" />
+                android:textSize="13sp" />
         </LinearLayout>
     </LinearLayout>
 
@@ -102,7 +102,7 @@
             android:layout_marginTop="2dp"
             android:lineSpacingExtra="2dp"
             android:textColor="@color/ink2"
-            android:textSize="11.5sp" />
+            android:textSize="13sp" />
     </LinearLayout>
 
     <ScrollView
@@ -161,17 +161,19 @@
             android:padding="10dp"
             android:textColor="@color/ink"
             android:textColorHint="@color/ink3"
-            android:textSize="14sp" />
+            android:textSize="16sp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnSend"
-            style="@style/Widget.Material3.Button.OutlinedButton"
+            style="@style/Widget.Material3.Button"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:minWidth="64dp"
+            android:minHeight="48dp"
             android:text="发送"
-            android:textColor="@color/ink"
-            app:strokeColor="@color/hairline" />
+            android:textColor="@color/send_ink"
+            app:backgroundTint="@color/send_surface"
+            app:cornerRadius="12dp" />
     </LinearLayout>
 </LinearLayout>

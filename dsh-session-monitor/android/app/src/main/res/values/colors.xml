@@ -11,8 +11,11 @@
     <color name="accentSoft">#F4E0D3</color>
     <color name="accentInk">#9F4C2D</color>
     <color name="teal">#2F6D62</color>
-    <color name="ok">#3E7C4F</color>
+    <color name="ok">#346B48</color>
     <color name="warn">#835307</color>
     <color name="warnSoft">#F6EAD0</color>
     <color name="bad">#A3312F</color>
+    <color name="action">#9B4428</color>
+    <color name="onAction">#FFFFFF</color>
+    <color name="syncBackground">#DFEDE6</color>
 </resources>

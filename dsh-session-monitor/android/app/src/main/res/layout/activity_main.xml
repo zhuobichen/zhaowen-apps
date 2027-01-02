@@ -16,44 +16,27 @@
         android:paddingEnd="14dp"
         android:paddingBottom="8dp">
 
-        <TextView
+        <ImageView
             android:id="@+id/logo"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:background="@drawable/bg_logo"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:text="›_"
-            android:textColor="@color/paper"
-            android:textSize="12sp"
-            android:textStyle="bold" />
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:contentDescription="@null"
+            android:src="@mipmap/ic_launcher" />
 
-        <LinearLayout
+        <TextView
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="4dp"
             android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="DSH 会话"
-                android:textColor="@color/ink"
-                android:textSize="17sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="1dp"
-                android:text="分区查看 · 同步状态 · 完成提醒"
-                android:textColor="@color/ink3"
-                android:textSize="11sp" />
-        </LinearLayout>
+            android:text="会话监视"
+            android:textColor="@color/ink"
+            android:textSize="18sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/pill"
+            android:maxWidth="152dp"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:background="@drawable/bg_pill_idle"
@@ -77,7 +60,8 @@
         <TextView
             android:id="@+id/tabDsh"
             android:layout_width="0dp"
-            android:layout_height="48dp"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_weight="1"
             android:background="@drawable/bg_pill_active"
             android:clickable="true"
@@ -85,13 +69,14 @@
             android:gravity="center"
             android:text="DSH"
             android:textColor="@color/accentInk"
-            android:textSize="13sp"
+            android:textSize="14sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/tabCodex"
             android:layout_width="0dp"
-            android:layout_height="48dp"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_marginStart="8dp"
             android:layout_weight="1"
             android:background="@drawable/bg_pill_idle"
@@ -100,7 +85,7 @@
             android:gravity="center"
             android:text="Codex"
             android:textColor="@color/ink2"
-            android:textSize="13sp"
+            android:textSize="14sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -117,10 +102,13 @@
         <EditText
             android:id="@+id/searchInput"
             android:layout_width="0dp"
-            android:layout_height="48dp"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_weight="1"
             android:background="@drawable/bg_input"
-            android:hint="搜索标题或工作区…"
+            android:drawableStart="@drawable/ic_search"
+            android:drawablePadding="7dp"
+            android:hint="搜索标题或工作区"
             android:imeOptions="actionSearch"
             android:inputType="text"
             android:maxLines="1"
@@ -128,16 +116,18 @@
             android:paddingEnd="10dp"
             android:textColor="@color/ink"
             android:textColorHint="@color/ink3"
-            android:textSize="13sp" />
+            android:textSize="14sp" />
 
         <CheckBox
             android:id="@+id/chkAbnormal"
+            android:buttonTint="@color/accentInk"
             android:layout_width="wrap_content"
-            android:layout_height="48dp"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
             android:layout_marginStart="6dp"
             android:text="只看异常"
             android:textColor="@color/ink2"
-            android:textSize="12.5sp" />
+            android:textSize="13sp" />
     </LinearLayout>
 
     <ScrollView
@@ -158,6 +148,7 @@
 
             <TextView
                 android:id="@+id/banner"
+                android:minHeight="48dp"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
@@ -173,7 +164,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 app:cardBackgroundColor="@color/surface"
-                app:cardCornerRadius="16dp"
+                app:cardCornerRadius="13dp"
                 app:cardElevation="0dp"
                 app:strokeColor="@color/hairline"
                 app:strokeWidth="1dp">
@@ -190,7 +181,7 @@
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
                         android:paddingStart="14dp"
-                        android:paddingTop="12dp"
+                        android:paddingTop="9dp"
                         android:paddingEnd="14dp"
                         android:paddingBottom="6dp">
 
@@ -198,10 +189,10 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:letterSpacing="0.08"
+                            android:letterSpacing="0.01"
                             android:text="运行中"
-                            android:textColor="@color/ink2"
-                            android:textSize="12sp"
+                            android:textColor="@color/ink"
+                            android:textSize="15sp"
                             android:textStyle="bold" />
 
                         <TextView
@@ -216,7 +207,7 @@
                             android:paddingBottom="1dp"
                             android:text="0"
                             android:textColor="@color/ink2"
-                            android:textSize="11sp" />
+                            android:textSize="12sp" />
                     </LinearLayout>
 
                     <LinearLayout
@@ -232,7 +223,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 app:cardBackgroundColor="@color/surface"
-                app:cardCornerRadius="16dp"
+                app:cardCornerRadius="13dp"
                 app:cardElevation="0dp"
                 app:strokeColor="@color/hairline"
                 app:strokeWidth="1dp">
@@ -249,7 +240,7 @@
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
                         android:paddingStart="14dp"
-                        android:paddingTop="12dp"
+                        android:paddingTop="9dp"
                         android:paddingEnd="14dp"
                         android:paddingBottom="6dp">
 
@@ -257,10 +248,10 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:letterSpacing="0.08"
+                            android:letterSpacing="0.01"
                             android:text="其他会话"
-                            android:textColor="@color/ink2"
-                            android:textSize="12sp"
+                            android:textColor="@color/ink"
+                            android:textSize="15sp"
                             android:textStyle="bold" />
 
                         <TextView
@@ -275,7 +266,19 @@
                             android:paddingBottom="1dp"
                             android:text="0"
                             android:textColor="@color/ink2"
-                            android:textSize="11sp" />
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/foldAll"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minHeight="48dp"
+                            android:layout_marginStart="6dp"
+                            android:text="全部折叠"
+                            android:textSize="13sp"
+                            android:textColor="@color/accentInk"
+                            android:visibility="gone" />
                     </LinearLayout>
 
                     <LinearLayout
@@ -294,17 +297,15 @@
                 android:gravity="center"
                 android:text="每 4 秒同步 · 只读"
                 android:textColor="@color/ink3"
-                android:textSize="11sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSettings"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="设置与配对"
-                android:textColor="@color/ink"
-                app:strokeColor="@color/hairline" />
+                android:textSize="12sp" />
         </LinearLayout>
     </ScrollView>
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnSettings"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:text="设置与配对"
+        android:textColor="@color/accentInk" />
 </LinearLayout>

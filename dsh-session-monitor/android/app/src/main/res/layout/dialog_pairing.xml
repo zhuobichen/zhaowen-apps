@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+<LinearLayout
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
@@ -12,17 +15,17 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:lineSpacingExtra="2dp"
-        android:text="先在电脑窗口 设置 → 手机 App 配对 生成一次性配对码（2 分钟内有效）。手机和电脑在同一 Wi-Fi，或都开着 Tailscale 时，可以在外面连回电脑。"
+        android:text="将手机和电脑接入同一 Wi-Fi 或 Tailscale。在电脑端打开“设置与配对”，生成有效期为 2 分钟的配对码。"
         android:textColor="@color/ink2"
-        android:textSize="12sp" />
+        android:textSize="14sp" />
 
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="14dp"
-        android:text="电脑地址（如 100.x.x.x:47810 或 http://192.168.x.x:47810）"
+        android:text="电脑地址"
         android:textColor="@color/ink"
-        android:textSize="12sp"
+        android:textSize="14sp"
         android:textStyle="bold" />
 
     <EditText
@@ -35,6 +38,7 @@
         android:hint="http://100.x.x.x:47810"
         android:inputType="textUri|textNoSuggestions"
         android:maxLines="1"
+        android:minHeight="48dp"
         android:padding="10dp"
         android:textColor="@color/ink"
         android:textColorHint="@color/ink3"
@@ -46,7 +50,7 @@
         android:layout_marginTop="12dp"
         android:text="一次性配对码（6 位数字）"
         android:textColor="@color/ink"
-        android:textSize="12sp"
+        android:textSize="14sp"
         android:textStyle="bold" />
 
     <EditText
@@ -59,8 +63,10 @@
         android:hint="000000"
         android:inputType="number"
         android:maxLength="6"
+        android:minHeight="48dp"
         android:padding="10dp"
         android:textColor="@color/ink"
         android:textColorHint="@color/ink3"
         android:textSize="16sp" />
 </LinearLayout>
+</ScrollView>

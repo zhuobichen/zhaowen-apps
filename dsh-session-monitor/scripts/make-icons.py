@@ -56,6 +56,11 @@ def render(size, bg, fg, border=None, dot=None, out=None):
 render(256, INK, PAPER, None, ACCENT_LIGHT, "icon.png")
 render(64, INK, PAPER, None, ACCENT_LIGHT, "icon-64.png")
 
+# 与窗口、快捷方式共用的 Windows 多尺寸图标
+with Image.open(os.path.join(ASSETS, "icon.png")) as mark:
+    sizes = [(n, n) for n in (16, 20, 24, 32, 48, 64, 128, 256)]
+    mark.save(os.path.join(ASSETS, "favicon.ico"), format="ICO", sizes=sizes)
+
 # 托盘空闲：纸色圆角方块 + 墨色提示符（浅色/深色任务栏都能看清）
 render(32, PAPER, INK, INK, None, "tray-idle.png")
 render(64, PAPER, INK, INK, None, "tray-idle@2x.png")

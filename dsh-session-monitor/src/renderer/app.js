@@ -85,6 +85,7 @@ try {
 let detail = null
 let listSignature = ''
 const collapsedWorkspaces = new Set()
+const filteredCollapsed = new Set()
 const groupLimits = new Map()
 let searchQuery = ''
 let onlyAbnormal = false
@@ -153,9 +154,9 @@ function updateSyncUi() {
   } else {
     text = `已同步 · ${clockText(scan.lastSuccessAt)}`
   }
-  pill.classList.remove('idle', 'active')
-  pill.classList.add(stale ? 'stale' : 'active')
-  pillText.textContent = text
+  pill.classList.remove('idle', 'active', 'stale')
+  pill.classList.add(stale ? 'stale' : scan.lastSuccessAt ? 'active' : 'idle')
+  if (pillText.textContent !== text) pillText.textContent = text
   pill.title = stale
     ? `超过 ${SYNC_STALE_MS / 1000} 秒没有新扫描（${scan.error || '电脑端扫描停滞'}）`
     : '同步状态'
@@ -163,9 +164,10 @@ function updateSyncUi() {
   if (bar) {
     bar.hidden = !stale || !snapshot
     if (!bar.hidden) {
-      $('stale-text').textContent = scan.lastSuccessAt
+      const staleText = scan.lastSuccessAt
         ? `数据停留在 ${clockText(scan.lastSuccessAt)}${scan.error ? `（${scan.error}）` : ''} · 已暂停发送，列表保持旧内容`
         : '正在读取会话数据…'
+      if ($('stale-text').textContent !== staleText) $('stale-text').textContent = staleText
     }
   }
   updateComposerState()
@@ -413,148 +415,109 @@ const REASON_CHIP = {
   error: { text: '出错', cls: 'bad' },
 }
 
-function checkIcon() {
+// Each icon is paired with a text state. Keep timestamps in a separate column.
+const rowPaths = {
+  completed: 'M4.5 10.2 8 13.7 15 6.5',
+  warn: 'M10 5.5v5.2M10 14v.2',
+  bad: 'm6.5 6.5 7 7m0-7-7 7',
+  running: 'M2 10h4l2.5-6 3 12 2.5-6h4',
+  idle: 'M5 10h10',
+}
+
+function statusIcon(kind) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('viewBox', '0 0 12 12')
+  svg.setAttribute('viewBox', '0 0 20 20')
   svg.setAttribute('aria-hidden', 'true')
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-  path.setAttribute('d', 'M2.5 6.2l2.3 2.3 4.7-5')
-  path.setAttribute('fill', 'none')
-  path.setAttribute('stroke', 'currentColor')
-  path.setAttribute('stroke-width', '1.8')
-  path.setAttribute('stroke-linecap', 'round')
-  path.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('class', 'row-icon ' + kind)
+  const path = document.createElementNS(svg.namespaceURI, 'path')
+  path.setAttribute('d', rowPaths[kind])
   svg.appendChild(path)
   return svg
-}
-
-function warnIcon() {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('viewBox', '0 0 12 12')
-  svg.setAttribute('aria-hidden', 'true')
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-  path.setAttribute('d', 'M6 2.6v4.2M6 9.2v.2')
-  path.setAttribute('fill', 'none')
-  path.setAttribute('stroke', 'currentColor')
-  path.setAttribute('stroke-width', '1.8')
-  path.setAttribute('stroke-linecap', 'round')
-  svg.appendChild(path)
-  return svg
-}
-
-function childrenSuffix(meta, item) {
-  const n = Number(item.childrenCount) || 0
-  if (n > 0) {
-    const running = Number(item.runningChildren) || 0
-    meta.appendChild(el('span', 'sep', '·'))
-    meta.appendChild(el('span', '', `含 ${n} 个子代理${running > 0 ? `（${running} 个运行中）` : ''}`))
-  }
-}
-
-function attachRowActivation(row, item) {
-  row.type = 'button'
-  row.dataset.key = `${item.source || 'dsh'}|${item.sessionId}`
-  row.setAttribute('aria-label', `${item.title || '未命名会话'}${item.workspace ? '，' + item.workspace : ''}`)
-  row.addEventListener('click', () => openDetail(item))
 }
 
 function isAbnormal(item) {
-  return item.status === 'completed' && item.reason && item.reason !== 'completed'
+  return isQuiet(item) || (item.status === 'completed' && item.reason && item.reason !== 'completed')
 }
 
 function matchesFilter(item) {
   if (onlyAbnormal && !isAbnormal(item)) return false
   if (!searchQuery) return true
-  const hay = `${item.title || ''} ${item.workspace || ''}`.toLowerCase()
-  return hay.includes(searchQuery)
+  return ((item.title || '未命名会话') + ' ' + (item.workspace || '未分组')).toLowerCase().includes(searchQuery)
 }
 
-function buildRunningRow(item) {
-  const row = el('button', 'row running-row clickable')
-  attachRowActivation(row, item)
-  row.append(el('span', 'status-dot running'))
-  const body = el('div', 'row-body')
-  const title = el('div', 'row-title', item.title || '未命名会话')
-  title.title = item.title || ''
-  body.appendChild(title)
-  const meta = el('div', 'row-meta')
-  if (item.workspace) {
-    const ws = el('span', 'workspace', item.workspace)
-    ws.title = item.workspace
-    meta.appendChild(ws)
-    meta.appendChild(el('span', 'sep', '·'))
+function isQuiet(item) {
+  return item.status === 'running' && (item.quietMs > 300000 ||
+    (item.lastActivityAt && Date.now() - item.lastActivityAt > 300000))
+}
+
+function buildSessionRow(item) {
+  const live = item.status === 'running'
+  const done = item.status === 'completed'
+  const quiet = isQuiet(item)
+  const result = REASON_CHIP[item.reason] || (done && isAbnormal(item) ? { text: '异常结束', cls: 'warn' } : null)
+  const kind = live ? (quiet ? 'warn' : 'running') : done ? (result?.cls || 'completed') : 'idle'
+  const label = live ? (quiet ? '暂无更新' : '运行中') : done ? (result?.text || '已完成') : '空闲'
+  const row = el('button', 'row')
+  row.type = 'button'
+  row.dataset.key = (item.source || 'dsh') + '|' + item.sessionId
+  const body = el('span', 'row-body')
+  const title = el('span', 'row-title', item.title || '未命名会话')
+  title.title = title.textContent
+  const meta = el('span', 'row-meta')
+  meta.appendChild(el('span', 'result ' + kind, label))
+  const add = (text) => {
+    if (!text) return
+    meta.append(el('span', 'sep', '·'), el('span', '', text))
   }
-  const quiet = item.quietMs > 5 * 60 * 1000 || (item.lastActivityAt && Date.now() - item.lastActivityAt > 5 * 60 * 1000)
-  const activity = el('span', 'last-activity mono')
-  activity.dataset.activity = String(item.lastActivityAt || Date.now())
-  activity.textContent = `最后活动 ${formatRelative(Number(activity.dataset.activity), Date.now())}`
-  if (quiet) meta.appendChild(el('span', 'chip warn', '暂无更新'))
-  meta.appendChild(activity)
-  childrenSuffix(meta, item)
-  body.appendChild(meta)
+  if (live) add(item.workspace)
+  if (done && item.durationMs != null) add('用时 ' + formatDuration(item.durationMs))
+  if (item.childrenCount > 0) {
+    const running = item.runningChildren > 0 ? '（' + item.runningChildren + ' 个运行中）' : ''
+    add(item.childrenCount + ' 个子代理' + running)
+  }
+  if (live && item.lastActivityAt) {
+    const activity = el('span', 'activity')
+    activity.dataset.activity = String(item.lastActivityAt)
+    meta.append(el('span', 'sep', '·'), activity)
+  }
+  body.append(title, meta)
   const side = el('span', 'row-side')
-  side.dataset.since = String(item.runningSince || item.lastActivityAt || Date.now())
-  side.textContent = formatClock(Math.max(0, Date.now() - Number(side.dataset.since)))
-  row.append(body, side)
-  return row
-}
-
-function buildSessionRow(item, hideWorkspace = false) {
-  const row = el('button', 'row done-row clickable')
-  attachRowActivation(row, item)
-  const status = item.status || 'idle'
-  const chipInfo = REASON_CHIP[item.reason]
-  if (status === 'completed') {
-    const cls = item.reason === 'completed' || !chipInfo ? 'completed' : chipInfo.cls
-    const icon = el('span', `status-check ${cls}`)
-    icon.appendChild(cls === 'completed' ? checkIcon() : warnIcon())
-    row.appendChild(icon)
-  } else {
-    const dot = el('span', 'status-dot idle-dot')
-    row.appendChild(dot)
+  const time = live ? (item.runningSince || item.lastActivityAt) : (item.endedAt && done ? item.endedAt : item.lastActivityAt)
+  if (time) {
+    side.dataset[live ? 'since' : 'timestamp'] = String(time)
+    const meaning = live ? '开始时间' : done ? '结束时间' : '最后活动'
+    side.title = meaning + ' ' + new Date(time).toLocaleString('zh-CN')
   }
-  const body = el('div', 'row-body')
-  const title = el('div', 'row-title', item.title || '未命名会话')
-  title.title = item.title || ''
-  body.appendChild(title)
-  const meta = el('div', 'row-meta')
-  if (!hideWorkspace && item.workspace) {
-    const ws = el('span', 'workspace', item.workspace)
-    ws.title = item.workspace
-    meta.appendChild(ws)
-  }
-  const sep = () => {
-    if (meta.childNodes.length > 0) meta.appendChild(el('span', 'sep', '·'))
-  }
-  if (status === 'completed' && item.endedAt) {
-    sep()
-    const relative = el('span', 'inline-mono mono')
-    relative.dataset.endedAt = String(item.endedAt)
-    relative.textContent = `${formatRelative(Number(item.endedAt), Date.now())}完成`
-    meta.appendChild(relative)
-    if (item.durationMs !== null && item.durationMs !== undefined) {
-      sep()
-      meta.appendChild(el('span', '', `用时 ${formatDuration(item.durationMs)}`))
-    }
-    if (chipInfo) meta.appendChild(el('span', `chip ${chipInfo.cls}`, chipInfo.text))
-  } else if (item.lastActivityAt) {
-    sep()
-    const relative = el('span', 'mono')
-    relative.dataset.activity = String(item.lastActivityAt)
-    relative.textContent = `最后活动 ${formatRelative(Number(item.lastActivityAt), Date.now())}`
-    meta.appendChild(relative)
-  }
-  childrenSuffix(meta, item)
-  body.appendChild(meta)
-  row.appendChild(body)
+  row.append(statusIcon(kind), body, side)
+  row.addEventListener('click', () => openDetail(item))
   return row
 }
 
 function emptyState(lines) {
   const box = el('div', 'empty')
-  box.appendChild(el('span', 'empty-mark', '◦'))
   for (const line of lines) box.appendChild(el('div', '', line))
+  if (searchQuery || onlyAbnormal) {
+    const reset = el('button', 'btn', '清除筛选')
+    reset.type = 'button'
+    reset.addEventListener('click', () => {
+      $('search-input').value = ''
+      $('chk-abnormal').checked = false
+      searchQuery = ''
+      onlyAbnormal = false
+      resetList()
+      $('search-input').focus()
+    })
+    box.append(reset)
+  }
   return box
+}
+
+function resetList() {
+  filteredCollapsed.clear()
+  groupLimits.clear()
+  $('main').scrollTop = 0
+  listSignature = ''
+  if (snapshot) renderSnapshot(snapshot)
 }
 
 function sessionsFor(source) {
@@ -599,8 +562,15 @@ function renderSnapshot(next) {
   $('tab-dsh').setAttribute('aria-selected', activeSource === 'dsh' ? 'true' : 'false')
   $('tab-codex').setAttribute('aria-selected', activeSource === 'codex' ? 'true' : 'false')
 
+  $('tab-dsh').tabIndex = activeSource === 'dsh' ? 0 : -1
+  $('tab-codex').tabIndex = activeSource === 'codex' ? 0 : -1
+  $('main').setAttribute('aria-labelledby', 'tab-' + activeSource)
   const banner = $('banner')
-  if (!next.sessionsRoot) {
+  if (activeSource === 'codex') {
+    banner.hidden = true
+    $('root-line').title = $('root-line').textContent = next.codexRoot || 'Codex 会话目录'
+    $('settings-root').textContent = next.sessionsRoot || '—'
+  } else if (!next.sessionsRoot) {
     banner.hidden = false
     $('banner-text').textContent = '请选择 DSH 数据目录（DSH_HOME，或它下面的 sessions 目录）。'
     $('root-line').textContent = '未找到 DSH 会话目录'
@@ -613,7 +583,7 @@ function renderSnapshot(next) {
     $('settings-root').textContent = next.sessionsRoot
   }
 
-  const all = sessionsFor(activeSource)
+  const all = activeSource === 'dsh' ? dshAll : codexAll
   const filtered = all.filter(matchesFilter)
   // 最新的对话排前面；时间相同按稳定编号排序
   const tie = (a, b) => String(a.sessionId || '').localeCompare(String(b.sessionId || ''))
@@ -624,8 +594,10 @@ function renderSnapshot(next) {
   $('running-count').textContent = String(running.length)
   $('done-count').textContent = String(others.length)
 
-  const sig = `${activeSource}|${searchQuery}|${onlyAbnormal}|${[...collapsedWorkspaces].sort().join(',')}|${[...groupLimits.entries()].join(',')}|`
-    + all.map((s) => `${s.source}:${s.sessionId}:${s.status}:${s.lastActivityAt}:${s.endedAt || 0}:${s.reason || ''}:${s.title}:${s.workspace}:${s.workspaceId || ''}:${s.childrenCount || 0}:${s.runningChildren || 0}:${s.runningSince || 0}`).join('\n')
+  const filtering = Boolean(searchQuery || onlyAbnormal)
+  const folds = filtering ? filteredCollapsed : collapsedWorkspaces
+  const sig = `${activeSource}|${searchQuery}|${onlyAbnormal}|${[...folds].sort().join(',')}|${[...groupLimits.entries()].join(',')}|`
+    + all.map((s) => `${s.source}:${s.sessionId}:${s.status}:${s.lastActivityAt}:${s.endedAt || 0}:${s.reason || ''}:${s.title}:${s.workspace}:${s.workspaceId || ''}:${s.childrenCount || 0}:${s.runningChildren || 0}:${s.runningSince || 0}:${s.durationMs ?? ''}:${isQuiet(s) ? 1 : 0}`).join('\n')
   if (sig === listSignature) {
     handleCompletions(next.completed || [])
     tick()
@@ -634,23 +606,25 @@ function renderSnapshot(next) {
   listSignature = sig
 
   const runningList = $('running-list')
-  runningList.replaceChildren()
-  if (running.length === 0) {
-    runningList.appendChild(emptyState(all.some((s) => s.status === 'running') ? ['没有匹配的会话。'] : ['没有正在运行的会话。', '安静。完成时这里会弹一条通知。']))
-  } else {
-    for (const item of running) runningList.appendChild(buildRunningRow(item))
-  }
-
   const doneList = $('done-list')
+  const previousKey = document.activeElement?.dataset?.key
+  const previousGroup = document.activeElement?.dataset?.group
+  const foldBtn = $('fold-all')
+  if (!others.length) foldBtn.hidden = true
+  foldBtn.onclick = null
+  runningList.replaceChildren()
   doneList.replaceChildren()
-  if (others.length === 0) {
-    if (all.length > 0) {
-      doneList.appendChild(emptyState(['没有匹配的会话。']))
-    } else if (activeSource === 'codex') {
-      doneList.appendChild(emptyState(['还没有检测到 Codex 会话。', 'Codex 产生会话后（~/.codex/sessions/*.jsonl）会自动出现在这里。']))
-    } else {
-      doneList.appendChild(emptyState(['暂无其它会话。']))
-    }
+  $('running-panel').hidden = !running.length && (filtering || !all.length)
+  $('running-hint').textContent = running.length ? '已运行' : '当前空闲'
+  $('running-panel').classList.toggle('quiet', !running.length)
+  for (const item of running) runningList.appendChild(buildSessionRow(item))
+
+  $('h-done').textContent = !filtered.length && filtering ? '筛选结果' : '其他会话'
+  if (!others.length) {
+    const message = running.length ? '其余会话将在这里显示' : filtering
+      ? (searchQuery ? '没有找到符合条件的会话' : '没有异常会话')
+      : '还没有检测到 ' + sourceLabel(activeSource) + ' 会话'
+    doneList.appendChild(emptyState([message]))
   } else {
     // 按工作区稳定编号分组（组内按最新活动倒序，工作区按组内最新时间倒序）
     const groups = new Map()
@@ -667,21 +641,34 @@ function renderSnapshot(next) {
         return group
       })
       .sort((a, b) => b.newest - a.newest || String(a.name).localeCompare(String(b.name)) || String(a.id).localeCompare(String(b.id)))
+    const keys = ordered.map((group) => activeSource + ':' + group.id)
+    const expand = keys.every((key) => folds.has(key))
+    foldBtn.hidden = ordered.length < 2
+    foldBtn.textContent = expand ? '全部展开' : '全部折叠'
+    foldBtn.onclick = () => {
+      for (const key of keys) {
+        if (expand) folds.delete(key)
+        else folds.add(key)
+      }
+      if (!filtering) saveCollapsed()
+      renderSnapshot(snapshot)
+      foldBtn.focus({ preventScroll: true })
+    }
     for (const group of ordered) {
       const key = `${activeSource}:${group.id}`
-      const collapsed = !searching && collapsedWorkspaces.has(key)
+      const collapsed = folds.has(key)
       const head = el('button', 'ws-head')
       head.type = 'button'
+      head.dataset.group = key
       head.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
       head.setAttribute('aria-label', `${group.name}，${group.items.length} 个会话，${collapsed ? '已折叠' : '已展开'}`)
-      head.appendChild(el('span', 'ws-caret', collapsed ? '▸' : '▾'))
+      head.appendChild(el('span', 'ws-caret'))
       head.appendChild(el('span', 'ws-name', group.name))
       head.appendChild(el('span', 'ws-count', String(group.items.length)))
       head.addEventListener('click', () => {
-        if (collapsedWorkspaces.has(key)) collapsedWorkspaces.delete(key)
-        else collapsedWorkspaces.add(key)
-        saveCollapsed()
-        listSignature = ''
+        if (collapsed) folds.delete(key)
+        else folds.add(key)
+        if (!filtering) saveCollapsed()
         if (snapshot) renderSnapshot(snapshot)
       })
       doneList.appendChild(head)
@@ -689,7 +676,7 @@ function renderSnapshot(next) {
       const body = el('div', 'ws-body')
       const limitKey = `${activeSource}:${group.id}`
       const limit = searching ? group.items.length : (groupLimits.get(limitKey) || groupLimitDefault)
-      for (const item of group.items.slice(0, limit)) body.appendChild(buildSessionRow(item, true))
+      for (const item of group.items.slice(0, limit)) body.appendChild(buildSessionRow(item))
       if (!searching && group.items.length > limit) {
         const more = el('button', 'btn small more-btn')
         more.type = 'button'
@@ -698,8 +685,8 @@ function renderSnapshot(next) {
           groupLimits.set(limitKey, limit + groupLimitDefault)
           listSignature = ''
           if (snapshot) renderSnapshot(snapshot)
-          const heads = doneList.querySelectorAll('.ws-head')
-          for (const node of heads) if (node.getAttribute('aria-label') && node.getAttribute('aria-label').startsWith(`${group.name}，`)) { node.focus(); break }
+          const head = [...doneList.querySelectorAll('.ws-head')].find((h) => h.dataset.group === key)
+          head?.nextElementSibling?.querySelectorAll('.row')[limit]?.focus()
         })
         body.appendChild(more)
       }
@@ -707,6 +694,12 @@ function renderSnapshot(next) {
     }
   }
 
+  if (previousKey || previousGroup) {
+    const controls = $('main').querySelectorAll('.row, .ws-head')
+    const target = [...controls].find((node) => previousKey
+      ? node.dataset.key === previousKey : node.dataset.group === previousGroup)
+    target?.focus({ preventScroll: true })
+  }
   handleCompletions(next.completed || [])
   tick()
 }
@@ -748,6 +741,7 @@ function openDetail(item) {
   $('detail-banner').hidden = true
   $('detail-input').value = ''
   $('detail-new-hint').hidden = true
+  $('btn-detail-back').focus()
   updateDetailHeader()
   updateComposerState()
   renderDetail('bottom')
@@ -1181,8 +1175,9 @@ function tick() {
   for (const node of document.querySelectorAll('[data-activity]')) {
     node.textContent = `最后活动 ${formatRelative(Number(node.dataset.activity), now)}`
   }
-  for (const node of document.querySelectorAll('[data-ended-at]')) {
-    node.textContent = `${formatRelative(Number(node.dataset.endedAt), now)}完成`
+  for (const node of document.querySelectorAll('[data-timestamp]')) {
+    const value = formatRelative(Number(node.dataset.timestamp), now)
+    if (node.textContent !== value) node.textContent = value
   }
   updateSyncUi()
   if (detail) updateProgressUi()
@@ -1275,7 +1270,9 @@ async function authorizeAndTestNotify() {
 
 function setSettingsOpen(open) {
   settingsOpen = open
-  $('settings').hidden = !open
+  const dialog = $('settings')
+  if (open && !dialog.open) dialog.showModal()
+  if (!open && dialog.open) dialog.close()
   $('btn-settings').setAttribute('aria-expanded', open ? 'true' : 'false')
   if (open) refreshDevices()
 }
@@ -1352,7 +1349,7 @@ function updatePairCodeUi() {
   const node = $('pairing-code-info')
   if (!node) return
   if (!pairCodeInfo) {
-    node.textContent = '点右侧生成；2 分钟内有效，用后即失效'
+    node.textContent = '2 分钟内有效，仅可使用一次'
     return
   }
   const left = Math.max(0, Math.ceil((pairCodeInfo.expiresAt - Date.now()) / 1000))
@@ -1381,16 +1378,26 @@ async function issuePairCode() {
 }
 
 function wireUi() {
-  $('tab-dsh').addEventListener('click', () => {
-    activeSource = 'dsh'
-    try { window.localStorage.setItem('dsm.source', activeSource) } catch { /* ignore */ }
-    if (snapshot) renderSnapshot(snapshot)
+  $('settings').addEventListener('close', () => {
+    settingsOpen = false
+    $('btn-settings').setAttribute('aria-expanded', 'false')
   })
-  $('tab-codex').addEventListener('click', () => {
-    activeSource = 'codex'
-    try { window.localStorage.setItem('dsm.source', activeSource) } catch { /* ignore */ }
-    if (snapshot) renderSnapshot(snapshot)
-  })
+  for (const source of ['dsh', 'codex']) {
+    const tab = $('tab-' + source)
+    tab.addEventListener('click', () => {
+      if (activeSource === source) return
+      activeSource = source
+      try { window.localStorage.setItem('dsm.source', source) } catch { /* ignore */ }
+      resetList()
+    })
+    tab.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+      event.preventDefault()
+      const next = event.key === 'Home' ? 'dsh' : event.key === 'End' ? 'codex' : source === 'dsh' ? 'codex' : 'dsh'
+      $('tab-' + next).click()
+      $('tab-' + next).focus()
+    })
+  }
   $('btn-detail-back').addEventListener('click', closeDetail)
   $('detail-send').addEventListener('click', () => sendDetailMessage())
   $('detail-input').addEventListener('keydown', (event) => {
@@ -1421,14 +1428,11 @@ function wireUi() {
   })
   $('search-input').addEventListener('input', (event) => {
     searchQuery = String(event.target.value || '').trim().toLowerCase()
-    groupLimits.clear()
-    listSignature = ''
-    if (snapshot) renderSnapshot(snapshot)
+    resetList()
   })
   $('chk-abnormal').addEventListener('change', (event) => {
     onlyAbnormal = Boolean(event.target.checked)
-    listSignature = ''
-    if (snapshot) renderSnapshot(snapshot)
+    resetList()
   })
 }
 

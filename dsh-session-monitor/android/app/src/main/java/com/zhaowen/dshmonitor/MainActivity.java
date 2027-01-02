@@ -52,7 +52,9 @@ public class MainActivity extends AppCompatActivity {
     private LinearLayout listRunning, listDone;
     private EditText searchInput;
     private CheckBox chkAbnormal;
+    private MaterialButton foldAll;
     private String activeSource = "dsh";
+    private final Set<String> filteredCollapsed = new HashSet<>();
     private final Set<String> collapsedGroups = new HashSet<>();
     private final Map<String, Integer> groupLimits = new HashMap<>();
     private String searchQuery = "";
@@ -83,6 +85,7 @@ public class MainActivity extends AppCompatActivity {
         banner = findViewById(R.id.banner);
         countRunning = findViewById(R.id.countRunning);
         countDone = findViewById(R.id.countDone);
+        foldAll = findViewById(R.id.foldAll);
         listRunning = findViewById(R.id.listRunning);
         listDone = findViewById(R.id.listDone);
         footInfo = findViewById(R.id.footInfo);
@@ -105,6 +108,7 @@ public class MainActivity extends AppCompatActivity {
                 String next = s == null ? "" : s.toString().trim().toLowerCase(Locale.getDefault());
                 if (next.equals(searchQuery)) return;
                 searchQuery = next;
+                filteredCollapsed.clear();
                 groupLimits.clear();
                 renderedSignature = "";
                 renderSnapshot(true);
@@ -113,6 +117,8 @@ public class MainActivity extends AppCompatActivity {
         chkAbnormal.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (onlyAbnormal == isChecked) return;
             onlyAbnormal = isChecked;
+            groupLimits.clear();
+            filteredCollapsed.clear();
             renderedSignature = "";
             renderSnapshot(true);
         });
@@ -149,6 +155,7 @@ public class MainActivity extends AppCompatActivity {
         if (source == null || source.equals(activeSource)) return;
         activeSource = "codex".equals(source) ? "codex" : "dsh";
         prefs.setSourceTab(activeSource);
+        filteredCollapsed.clear();
         groupLimits.clear();
         renderedSignature = "";
         refreshHeader();
@@ -278,8 +285,8 @@ public class MainActivity extends AppCompatActivity {
             pill.setTextColor(getColor(R.color.ink2));
         } else if (fresh) {
             pill.setText("已同步 · " + clockText(scanAt > 0 ? scanAt : prefs.lastOkAt()));
-            pill.setBackgroundResource(R.drawable.bg_pill_active);
-            pill.setTextColor(getColor(R.color.accentInk));
+            pill.setBackgroundResource(R.drawable.bg_sync);
+            pill.setTextColor(getColor(R.color.teal));
         } else {
             long shownAt = scanAt > 0 ? scanAt : prefs.lastOkAt();
             pill.setText(shownAt > 0 ? "数据停留在 " + clockText(shownAt) : "正在读取…");
@@ -296,7 +303,14 @@ public class MainActivity extends AppCompatActivity {
         renderSnapshot(false);
     }
 
+    private boolean isQuiet(JSONObject o) {
+        if (!"running".equals(o.optString("status"))) return false;
+        long last = o.optLong("lastActivityAt", 0);
+        return o.optLong("quietMs", 0) > 300_000L || (last > 0 && System.currentTimeMillis() - last > 300_000L);
+    }
+
     private boolean isAbnormal(JSONObject o) {
+        if (isQuiet(o)) return true;
         String status = o.optString("status", "idle");
         String reason = o.optString("reason", "");
         return "completed".equals(status) && !reason.isEmpty() && !"completed".equals(reason);
@@ -321,6 +335,8 @@ public class MainActivity extends AppCompatActivity {
             listDone.addView(emptyText("暂无会话。"));
             countRunning.setText("0");
             countDone.setText("0");
+            foldAll.setVisibility(View.GONE);
+            renderedSignature = "";
             return;
         }
 
@@ -353,13 +369,16 @@ public class MainActivity extends AppCompatActivity {
                         .append(o.optString("reason", "")).append(':')
                         .append(o.optLong("endedAt", 0)).append(':')
                         .append(o.optLong("lastActivityAt", 0)).append(':')
+                        .append(onlyAbnormal && isQuiet(o)).append(':')
                         .append(o.optLong("runningSince", 0)).append(':')
                         .append(o.optInt("childrenCount", 0)).append(':')
                         .append(o.optInt("runningChildren", 0)).append(':')
                         .append(o.has("durationMs") && !o.isNull("durationMs") ? o.optLong("durationMs", 0) : -1).append('\n');
             }
+            boolean filtering = onlyAbnormal || !searchQuery.isEmpty();
+            Set<String> folds = filtering ? filteredCollapsed : collapsedGroups;
             String signature = contentSig + "|" + fresh + "|" + prefs.lastError() + "|" + activeSource + "|" + searchQuery
-                    + "|" + onlyAbnormal + "|" + (searchQuery.isEmpty() ? new TreeSet<>(collapsedGroups) : "search") + "|" + groupLimits;
+                    + "|" + onlyAbnormal + "|" + new TreeSet<>(folds) + "|" + groupLimits;
             if (!force && signature.equals(renderedSignature)) return;
             renderedSignature = signature;
             tickers.clear();
@@ -368,11 +387,9 @@ public class MainActivity extends AppCompatActivity {
 
             List<JSONObject> runningItems = new ArrayList<>();
             List<JSONObject> otherItems = new ArrayList<>();
-            boolean anyMatching = false;
             for (JSONObject o : all) {
                 if (!isSource(o.optString("source", "dsh"))) continue;
                 if (!matchesFilter(o)) continue;
-                anyMatching = true;
                 if ("running".equals(o.optString("status", "idle"))) runningItems.add(o);
                 else otherItems.add(o);
             }
@@ -390,16 +407,13 @@ public class MainActivity extends AppCompatActivity {
             countRunning.setText(String.valueOf(rc));
             countDone.setText(String.valueOf(dc));
 
-            if (rc == 0) {
-                listRunning.addView(emptyText(anyMatching ? "没有匹配的会话。" : "没有正在运行的会话。"));
-            } else {
-                for (JSONObject o : runningItems) addRunningRow(o);
-            }
+            foldAll.setVisibility(View.GONE);
+            foldAll.setOnClickListener(null);
+            for (JSONObject o : runningItems) addRunningRow(o);
             if (dc == 0) {
-                listDone.addView(emptyText(anyMatching ? "没有匹配的会话。"
-                        : (activeSource.equals("codex")
-                            ? "还没有检测到 Codex 会话。\nCodex 产生会话后（~/.codex/sessions）会自动出现在这里。"
-                            : "暂无其它会话。")));
+                listDone.addView(emptyText(rc > 0 ? "暂无其他会话"
+                        : filtering ? "没有符合筛选条件的会话"
+                        : "还没有检测到 " + DshApi.sourceLabel(activeSource) + " 会话"));
             } else {
                 boolean searching = !searchQuery.isEmpty();
                 Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
@@ -434,11 +448,24 @@ public class MainActivity extends AppCompatActivity {
                     c = String.valueOf(groupNames.get(a)).compareTo(String.valueOf(groupNames.get(b)));
                     return c != 0 ? c : a.compareTo(b);
                 });
+                if (ids.size() > 1) {
+                    Set<String> keys = new HashSet<>();
+                    for (String id : ids) keys.add(activeSource + ":" + id);
+                    boolean expand = folds.containsAll(keys);
+                    foldAll.setText(expand ? "全部展开" : "全部折叠");
+                    foldAll.setVisibility(View.VISIBLE);
+                    foldAll.setOnClickListener(v -> {
+                        if (expand) folds.removeAll(keys);
+                        else folds.addAll(keys);
+                        if (!filtering) prefs.setCollapsedGroups(collapsedGroups);
+                        renderSnapshot(true);
+                    });
+                }
                 for (String id : ids) {
                     List<JSONObject> items = groups.get(id);
                     String ws = names.get(id);
                     String key = activeSource + ":" + id;
-                    boolean collapsed = !searching && collapsedGroups.contains(key);
+                    boolean collapsed = folds.contains(key);
                     addWorkspaceHeader(ws, items.size(), key, collapsed);
                     if (collapsed) continue;
                     int limit = searching ? items.size() : Math.min(items.size(), groupLimits.containsKey(key) ? groupLimits.get(key) : GROUP_PAGE);
@@ -447,7 +474,8 @@ public class MainActivity extends AppCompatActivity {
                         int remaining = items.size() - limit;
                         MaterialButton more = new MaterialButton(this);
                         more.setText("显示更多（剩余 " + remaining + " 条）");
-                        more.setTextSize(12);
+                        more.setTextSize(13);
+                        more.setMinHeight(dp(48));
                         more.setOnClickListener(v -> {
                             groupLimits.put(key, limit + GROUP_PAGE);
                             renderedSignature = "";
@@ -489,7 +517,7 @@ public class MainActivity extends AppCompatActivity {
         TextView meta = row.findViewById(R.id.meta);
         TextView side = row.findViewById(R.id.side);
         glyph.setText("●");
-        glyph.setTextColor(getColor(R.color.accent));
+        glyph.setTextColor(getColor(R.color.teal));
         String source = o.optString("source", "dsh");
         String sessionId = o.optString("sessionId", "");
         String sessionTitle = o.optString("title", "未命名会话");
@@ -502,9 +530,12 @@ public class MainActivity extends AppCompatActivity {
         final int runningChildren = o.optInt("runningChildren", 0);
         Runnable ticker = () -> {
             long now = System.currentTimeMillis();
-            side.setText(DshApi.formatClock(now - since));
+            side.setText(since > 0 ? DshApi.formatClock(Math.max(0L, now - since)) : "");
             List<String> parts = new ArrayList<>();
-            if (lastActivity > 0 && now - lastActivity > 5 * 60 * 1000L) parts.add("暂无更新");
+            boolean quiet = isQuiet(o);
+            glyph.setText(quiet ? "!" : "●");
+            glyph.setTextColor(getColor(quiet ? R.color.warn : R.color.teal));
+            if (quiet) parts.add("暂无更新");
             if (lastActivity > 0) parts.add("最后活动 " + DshApi.formatRelative(lastActivity, now));
             parts.add(DshApi.sourceLabel(source));
             if (!workspace.isEmpty()) parts.add(workspace);
@@ -520,19 +551,21 @@ public class MainActivity extends AppCompatActivity {
     private void addWorkspaceHeader(String workspace, int count, String key, boolean collapsed) {
         TextView header = new TextView(this);
         header.setText((collapsed ? "▸  " : "▾  ") + workspace + "   ·   " + count);
-        header.setTextSize(12.5f);
+        header.setTextSize(14);
+        header.setMinHeight(dp(48));
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
         header.setTypeface(Typeface.DEFAULT_BOLD);
         header.setTextColor(getColor(R.color.ink2));
-        header.setPadding(dp(14), dp(14), dp(14), dp(8));
+        header.setPadding(dp(14), dp(9), dp(14), dp(9));
         header.setBackgroundColor(getColor(R.color.surface2));
         header.setClickable(true);
         header.setFocusable(true);
         header.setContentDescription(workspace + "，" + count + " 个会话，" + (collapsed ? "已折叠，点按展开" : "已展开，点按折叠"));
         header.setOnClickListener(v -> {
-            if (!searchQuery.isEmpty()) return;
-            if (collapsedGroups.contains(key)) collapsedGroups.remove(key);
-            else collapsedGroups.add(key);
-            prefs.setCollapsedGroups(collapsedGroups);
+            boolean filtering = onlyAbnormal || !searchQuery.isEmpty();
+            Set<String> folds = filtering ? filteredCollapsed : collapsedGroups;
+            if (!folds.remove(key)) folds.add(key);
+            if (!filtering) prefs.setCollapsedGroups(collapsedGroups);
             renderedSignature = "";
             renderSnapshot(true);
         });
@@ -584,11 +617,12 @@ public class MainActivity extends AppCompatActivity {
             List<String> parts = new ArrayList<>();
             // 异常/警告信息排第二行最前面
             if ("completed".equals(finalStatus) && endedAt > 0) {
-                if (abnormal) parts.add(kindLabel);
-                parts.add(DshApi.formatRelative(endedAt, now) + "完成");
+                parts.add(abnormal ? kindLabel : "已完成");
+                side.setText(DshApi.formatRelative(endedAt, now));
                 if (hasDuration) parts.add("用时 " + DshApi.formatDuration(duration));
-            } else if (lastActivity > 0) {
-                parts.add("最后活动 " + DshApi.formatRelative(lastActivity, now));
+            } else {
+                parts.add(abnormal ? kindLabel : "空闲");
+                if (lastActivity > 0) side.setText(DshApi.formatRelative(lastActivity, now));
             }
             if (!hideWorkspace) {
                 parts.add(DshApi.sourceLabel(source));

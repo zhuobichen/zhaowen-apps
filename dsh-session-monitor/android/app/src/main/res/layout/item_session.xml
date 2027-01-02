@@ -3,6 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:baselineAligned="false"
+    android:background="?attr/selectableItemBackground"
     android:minHeight="48dp"
     android:orientation="horizontal"
     android:paddingStart="14dp"
@@ -30,19 +31,18 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"
-            android:singleLine="true"
+            android:maxLines="2"
             android:textColor="@color/ink"
-            android:textSize="14.5sp" />
+            android:textSize="16sp" />
 
         <TextView
             android:id="@+id/meta"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:ellipsize="end"
-            android:maxLines="3"
+            android:lineSpacingMultiplier="1.1"
             android:textColor="@color/ink2"
-            android:textSize="12sp" />
+            android:textSize="13sp" />
     </LinearLayout>
 
     <TextView
@@ -51,7 +51,8 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="8dp"
         android:layout_marginTop="2dp"
-        android:fontFamily="monospace"
+        android:maxWidth="100dp"
+        android:fontFeatureSettings="tnum"
         android:textColor="@color/ink3"
-        android:textSize="12sp" />
+        android:textSize="13sp" />
 </LinearLayout>

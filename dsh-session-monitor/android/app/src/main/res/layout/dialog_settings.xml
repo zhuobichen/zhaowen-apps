@@ -27,11 +27,12 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:lineSpacingExtra="2dp"
-            android:text="手机默认只有「监视（只看状态）」权限。需要看对话或发消息，请在电脑窗口 设置 → 手机 App 配对 里给这台设备授权，可随时撤销。"
+            android:text="手机默认只看状态。如需阅读或发送消息，请在电脑端“设置与配对”中授权。"
             android:textColor="@color/ink2"
-            android:textSize="12sp" />
+            android:textSize="13sp" />
 
         <com.google.android.material.button.MaterialButton
+            android:minHeight="48dp"
             android:id="@+id/btnRepair"
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="match_parent"
@@ -67,7 +68,7 @@
                     android:layout_marginTop="1dp"
                     android:text="通知栏常驻，App 退到后台也能收到完成提醒"
                     android:textColor="@color/ink3"
-                    android:textSize="11.5sp" />
+                    android:textSize="13sp" />
             </LinearLayout>
 
             <androidx.appcompat.widget.SwitchCompat
@@ -77,6 +78,7 @@
         </LinearLayout>
 
         <com.google.android.material.button.MaterialButton
+            android:minHeight="48dp"
             android:id="@+id/btnBattery"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
@@ -88,12 +90,13 @@
             android:textSize="12.5sp" />
 
         <com.google.android.material.button.MaterialButton
+            android:minHeight="48dp"
             android:id="@+id/btnClose"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:backgroundTint="@color/accent"
+            app:backgroundTint="@color/action"
             android:text="关闭"
-            android:textColor="#FFFFFF" />
+            android:textColor="@color/onAction" />
     </LinearLayout>
 </ScrollView>
