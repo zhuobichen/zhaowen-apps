@@ -14,7 +14,7 @@
 - **1 秒刷新**：手机与电脑端详情页每秒刷新消息与进展。
 - **模型切换**：DSH 会话详情页提供与 WebUI 同源的模型目录（provider/model + reasoning effort），通过本地桥调用 `sessionController.selectModel` 切换当前会话模型并保存为默认选择。模型目录服务不可用时会显示桥未运行的提示。
 - **文件下载与预检**：会话中的附件（`file` / `image` 块）与助手文字里的本地 Markdown 文件链接都可点击下载。点击后先调用 `/api/mobile/file-info`：显示真实文件名、大小，并明确显示「允许下载（已通过本会话白名单）」或「不允许下载（原因 + 校验码）」，确认后才开始下载。下载中手机端和电脑端都实时显示进度与速度（KB/s、MB/s）；手机使用系统 DownloadManager 保存到 Downloads，退出 App 后仍继续下载。`/api/mobile/file` 只放行**该会话对话里真实出现过的文件**（附件 sha256 或本地链接白名单），支持 Range 传输。需要「可阅读」权限。
-- **手机上传文件 / 相册图片**：详情页输入框旁新增「附件」按钮，可选择相册图片（PNG / JPEG / WebP / GIF，单张 ≤50 MB）或任意文件（≤100 MB）。附件先复制到 App 私有 outbox，再随持久发送队列流式上传到当前 DSH 会话；退出详情页/切后台不会丢，失败会保留并重试。图片经 DSH 附件服务校验、归一化后作为 `image` 块进入会话，文件作为 `file` 块进入会话；历史中显示名称/大小/图片尺寸并可下载。上传需要「可发送」权限、DSH 本地桥以及 DSH 自带的 `fileUploads` 服务。
+- **手机上传文件 / 相册图片（支持多选）**：详情页输入框旁新增「附件」按钮，可一次从相册选多张图片（PNG / JPEG / WebP / GIF，单张 ≤50 MB）或多个文件（单个 ≤100 MB）；最多 **10 个附件**、合计 ≤100 MB。已选附件在输入框上方汇总显示，点击可逐个移除或清空。附件先复制到 App 私有 outbox，再随持久发送队列**合并成同一条消息**流式上传到当前 DSH 会话；退出详情页/切后台不会丢，失败会保留并重试。图片经 DSH 附件服务校验、归一化后作为 `image` 块进入会话，文件作为 `file` 块进入会话；历史中显示名称/大小/图片尺寸并可下载。上传需要「可发送」权限、DSH 本地桥以及 DSH 自带的 `fileUploads` 服务。
 - **文字选择与复制**：手机端**长按任意消息气泡**打开「选择并复制文字」面板：可在只读文本中自由拖选，也可点「复制全文」一键复制到系统剪贴板；普通（无链接）气泡也支持系统原生长按选区。电脑端可直接拖选气泡内文字复制。
 - **可靠发送**：手机点发送时先把 `clientRequestId` 写入本地持久化队列，再由前台服务 `SendQueueService` 投递；立即退出详情页/切后台不会丢消息。连接不上电脑的消息会保留重试（幂等 requestId 避免重复）；返回「结果未知」的消息绝不自动重发。
 - **格式化对话**：手机上用户与助手文字按 Markdown 渲染（标题、粗体/斜体、行内代码、代码块、列表、引用、链接、表格等宽块），不再是一大段纯文本。
@@ -63,7 +63,8 @@
   - 消息带 `msgId`（DSH 消息 `id` / Codex `payload.id`）与 `rpcId`（DSH `source.rpcId`）供手机端与待处理项、发送回执关联去重。
   - 超过 64MB 的 DSH 大日志从文件尾部读取最多 64MB 的帧（`truncated:true`），不再直接返回空历史。
 - `POST /api/mobile/send`：body `{ "source": "dsh|codex", "sessionId": "<id>", "text": "...", "clientRequestId": "<8~120 位>" }`，只接受非空纯文本（最多 16000 字），需要「可发送」权限。服务端先按 `设备+来源+会话+请求编号` 落回执再调用发送器：同编号同内容返回原状态（幂等），同编号不同内容返回 409 `REQUEST_CONFLICT`；响应含 `requestId/state/messageId`。`state` 为 `pending / queued / accepted / delivered / failed / unknown`；`unknown`（例如桥超时）表示结果未知，调用方不得自动重发。`GET /api/mobile/send-status?...&requestId=<id>` 可查询回执。Codex 发送前校验会话 cwd 目录仍存在（`SESSION_DIR_UNAVAILABLE`），DSH 凭完整会话索引确认会话。
-- `POST /api/mobile/send-attachment`：手机上传附件并发送到当前 DSH 会话（仅 DSH）。请求体是流式自定义帧：`DSM1`(4 字节) + 元数据长度(4 字节大端) + UTF-8 元数据 JSON + 原始文件字节；元数据含 `source/sessionId/kind("image"|"file")/name/mediaType/text/clientRequestId`，必须带 `Content-Length`。需要「可发送」权限。服务器只读取帧头与元数据，**不落临时文件、不整文件入内存**，把剩余字节直接流式转发给 DSH 桥的 `/send-attachment`；回执按「设备+来源+会话+请求编号」幂等（内容指纹含文字、类型、名字与字节数）。文件上限 100 MB，图片仅支持 PNG/JPEG/WebP/GIF（DSH 默认单图上限 50 MB）。随附的文字说明约 1300 个汉字以内（更长请单独发文字消息）。返回 `requestId/state/kind/attachment` 等；`unknown` 语义同纯文字发送。
+- `POST /api/mobile/send-attachments`（v0.7.0+，手机默认使用）：一次上传多个文件/图片并合并成同一条 DSH 消息。请求体是 `DSM2`(4 字节) + 元数据长度(4 字节大端) + UTF-8 元数据 JSON + 按 `files` 顺序拼接的原始文件字节；元数据含 `source/sessionId/text/clientRequestId/files:[{kind("image"|"file"),name,mediaType,bytes}]`，必须带 `Content-Length`。需要「可发送」权限。服务器只读取帧头与元数据，**不落临时文件、不整文件入内存**，把完整帧直接流式转发给 DSH 桥的 `/send-attachments`。最多 20 个附件、合计 ≤100 MB；单张图片 ≤50 MB，仅支持 PNG/JPEG/WebP/GIF。回执按「设备+来源+会话+请求编号」幂等（内容指纹含文字与所有附件的类型/名字/字节数）。返回 `requestId/state/kind("multi")/attachments/receipts` 等；`unknown` 语义同纯文字发送。
+- `POST /api/mobile/send-attachment`（旧版 v0.6.0 兼容保留）：单附件帧 `DSM1` + 元数据 + 原始文件字节；新 App 不再使用。随附文字说明约 1300 个汉字以内。
     - `GET /api/mobile/snapshot` 仅返回展示必需字段（不含本机路径 `cwd`、令牌、工具参数），并带 `scan: { ok, lastSuccessAt, error }`；`GET /api/mobile/events?since=<游标>` 返回结束事件流（不传 `since` 或传 `baseline` 只取基线 `latestId`），用于断线补通知与去重。
     - `GET /api/mobile/file?source=dsh&sessionId=<id>&attachmentId=sha256:...` 或 `&path=<本地文件绝对路径>`：文件传输通道。只允许该会话对话中引用过的附件/本地链接，未引用返回 400 `FILE_NOT_REFERENCED`；需要「可阅读」权限。
     - `GET /api/mobile/file-info?source=dsh|codex&sessionId=<id>&attachmentId=...` 或 `&path=...`：下载前预检。通过白名单时返回 `{ok:true, allowed:true, name, bytes, kind, check}`；未通过返回 HTTP 200 的 `{ok:true, allowed:false, code, error}`，客户端据此明确提示「不允许下载」，不会发起下载请求；需要「可阅读」权限。
@@ -83,9 +84,10 @@ dsh plugin --profile web add "<dsh-session-monitor目录>\bridge\dsh-plugin"
 
 然后重启 DSH（或像开发时一样触发 profile patch 热加载）。插件只监听 `127.0.0.1` 的随机端口，把端口和访问令牌写入 `$DSH_HOME\monitor-bridge.json`，并在收到带 Bearer 令牌的 `/send` 时调用 `sessionController.prompt(mode: 'queue')`——消息会进入目标会话的收件箱（运行中会话在下一个输入边界读取，空闲会话会被唤醒续跑），不会另开新会话。
 
-插件还提供 `/models`、`/select-model` 与 `/send-attachment`：
+插件还提供 `/models`、`/select-model` 与 `/send-attachment` / `/send-attachments`：
 
 - `/send-attachment`：接收原始字节流（query 带 `sessionId/requestId/kind/name/mediaType/text`），调用 DSH 自带的 `ctx.fileUploads.uploadStream`（文件）或 `uploadImageStream`（图片）拿到同会话的 staged `receiptId`，再用 `content: [文字?, { type: 'file', receiptId }]` 调用 `sessionController.prompt(mode: 'queue')`。图片会由 DSH 校验并归一化，作为 `image` 块入库；文件作为 `file` 块入库。需要 DSH 版本自带 `fileUploads` 服务；若未加载会返回 503 `UPLOAD_UNAVAILABLE`。
+- `/send-attachments`（v0.7.0+）：接收 `DSM2` 多附件帧（`sessionId/requestId/text/files` + 原始字节），按顺序逐个调用 `uploadImageStream` / `uploadStream` 拿到多个 `receiptId`，再用 `content: [文字?, { type: 'file', receiptId }, ...]` 合并成**一条** `sessionController.prompt(mode: 'queue')`。图片会作为多个 `image` 块进入同一轮消息。
 - 附件上传仍受桥 Bearer 令牌保护；桥只绑定 `127.0.0.1`，不会对外暴露。
 - `GET /model-info?provider=...&model=...` 是只读诊断接口，返回 DSH `ctx.llm.resolveModelInfo()` 的能力声明（`inputModalities` 等）。**若模型实际支持图片、但 DSH 报 `MODEL_DOES_NOT_SUPPORT_IMAGES`**：先查该接口确认 `inputModalities` 是否包含 `image`；自定义 `openai-completions` 路由（如 `ds/deepseek-flash` 官方直连、`bailian/deepseek-v4.1-flash-1214` 百炼）默认按纯文本处理，需要在 profile patch 的模型条目加 `input: [ text, image ]` 后热加载/重启 DSH。内置 `deepseek-flash` 目录本身已声明支持图片；`deepseek-v4-pro` 默认不支持图片。
 
@@ -138,7 +140,7 @@ src/
   launcher.js       启动器：起服务 + 用 Edge/Chrome --app 开窗（已有实例则直接开窗）
   renderer/         index.html / style.css / app.js（无框架，暖纸配色 + 深色自适应）
 assets/             应用图标（scripts/make-icons.py 生成）
-test/                monitor.test.js / history.test.js / send.test.js / security.test.js / features.test.js（配对权限、回执幂等、事件游标、附件上传与文件白名单），共 28 条单测
+test/                monitor.test.js / history.test.js / send.test.js / security.test.js / features.test.js（配对权限、回执幂等、事件游标、单/多附件上传与文件白名单），共 29 条单测
 bridge/dsh-plugin/  DSH 本地发送桥（127.0.0.1 + Bearer，发送/模型/附件）
 启动.vbs / 启动.cmd   双击启动入口
 ```
@@ -167,7 +169,7 @@ python scripts/make-icons.py   # 重新生成图标（需要 Pillow）
 - **Codex 监视依赖 rollout JSONL 日志**（`$CODEX_HOME/sessions` / `archived_sessions`）。若本机 Codex 版本/配置只写其他存储（例如 SQLite history）或日志文件尚未落盘，监视器会把它当作无会话而不是猜状态；此时需确认 Codex 的 session rollout 落盘正常。
 - **DSH 发送桥需要安装并生效**（重启 DSH 或按 profile patch 热挂）；桥未运行时发送会明确失败，不再返回假成功。
     - **模型切换需要电脑端安装并重启最新版 DSH 本地桥插件**（`bridge/dsh-plugin` 新增 `/models` 与 `/select-model`）；未安装时仍可查看当前模型但无法切换。
-    - **文件/图片上传也需要最新版桥插件**（`/send-attachment`，依赖 DSH 的 `fileUploads` 服务）；未加载新桥时发送附件会失败并提示 `UPLOAD_UNAVAILABLE`，不会假装已发送。Codex 会话暂不支持上传附件。
+- **文件/图片上传也需要最新版桥插件**（v0.7.0+ 使用 `/send-attachments`，旧单附件 `/send-attachment` 保留兼容；依赖 DSH 的 `fileUploads` 服务）；未加载新桥时发送附件会失败并提示 `UPLOAD_UNAVAILABLE`，不会假装已发送。Codex 会话暂不支持上传附件；一次最多 10 个附件（协议上限 20）、合计 ≤100 MB。
     - 相册选图目前只把 PNG / JPEG / WebP / GIF 作为图片发送；HEIC 等其它格式会按普通文件上传（不会当作图片理解），需先在相册里导出为 JPEG。
 - 公开构建的 Android App 不再内置任何地址或令牌（构建脚本忽略本机 `local.defaults.properties`），首次启动必须配对；一次性配对码是 6 位数字（未实现二维码扫描）。设备凭据目前保存在应用私有 SharedPreferences 中，未接入 Android Keystore / HTTPS。
 - 桌面端与手机端仍使用轮询 + 全量重建列表（未改成 RecyclerView / 虚拟列表）；桌面端大分组与搜索已分页，历史读取已移到工作线程。

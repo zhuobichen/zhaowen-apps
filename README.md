@@ -7,7 +7,7 @@
 | [MapMate](MapMate/) | 会说话的手机地图：高德地图 + DeepSeek Agent，主打骑行导航与记录 | Java · Material3 · 高德 SDK 10.0 · DeepSeek API | 自用可用 |
 | [卷灵 / JuanLing](VideoQuiz/) | 拍试卷录像或照片 → 交给自己的电脑识别解题 → 答案直接回传手机（默认 txt） | Java · Material3 · 本地 DSH 桥接 · CUDA OCR · 判定模型 | v4.5 |
 | [灵台 / Lingtai](Lingtai/) | 本地书架与电子书阅读器：书架 · 阅读 · 笔记 · AI 助手，内置书库，中文 PDF 全文提取 | Python 标准库 · 原生 JS · PyMuPDF · PyInstaller | 桌面版 v1.0 |
-| [会话监视器](dsh-session-monitor/) | 观察 DSH 与 Codex 会话：运行中 / 最近完成，完成时手机通知；每秒刷新、模型切换、手机上传文件/图片、文字选择复制、下载预检与速度、可靠发送 | Java · Material3 · Node 本地服务 · 局域网/Tailscale | v0.6.0 |
+| [会话监视器](dsh-session-monitor/) | 观察 DSH 与 Codex 会话：运行中 / 最近完成，完成时手机通知；每秒刷新、模型切换、手机一次传多张图片/多个附件、文字选择复制、下载预检与速度、可靠发送 | Java · Material3 · Node 本地服务 · 局域网/Tailscale | v0.7.0 |
 
 ## 下载
 

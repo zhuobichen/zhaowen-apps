@@ -219,7 +219,7 @@
             android:layout_height="wrap_content"
             android:minHeight="36dp"
             android:minWidth="48dp"
-            android:text="移除"
+            android:text="清空"
             android:textColor="@color/accentInk"
             android:textSize="12sp" />
     </LinearLayout>
