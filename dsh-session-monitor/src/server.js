@@ -1065,7 +1065,14 @@ export function createHttpServer(token, version = '0.0.0') {
           error: result.error || '',
         })
       } finally {
-        try { fs.rmSync(framed.filePath, { force: true }) } catch { /* ignore */ }
+        const tmpPath = framed.filePath
+        try {
+          fs.rmSync(tmpPath, { force: true })
+        } catch {
+          // Windows 上文件句柄可能晚几百毫秒才释放，稍后重试清理，避免留下大附件。
+          const timer = setTimeout(() => { try { fs.rmSync(tmpPath, { force: true }) } catch { /* ignore */ } }, 1500)
+          if (typeof timer.unref === 'function') timer.unref()
+        }
       }
       return
     }

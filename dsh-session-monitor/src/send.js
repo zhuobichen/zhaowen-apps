@@ -229,6 +229,8 @@ export async function sendDshAttachmentViaBridge({
       const code = error && error.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
       lastUnreachable = { ok: false, code, error: `DSH 桥不可用：${error && error.message ? error.message : String(error)}` }
       if (code === 'BRIDGE_TIMEOUT') return lastUnreachable
+    } finally {
+      try { stream?.destroy?.() } catch { /* ignore */ }
     }
   }
   return lastUnreachable || { ok: false, code: 'BRIDGE_UNAVAILABLE', error: '未发现 DSH 本地桥插件' }

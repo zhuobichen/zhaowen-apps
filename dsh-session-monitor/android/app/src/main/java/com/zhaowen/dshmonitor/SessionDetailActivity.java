@@ -749,11 +749,11 @@ public class SessionDetailActivity extends AppCompatActivity {
 
         for (DshApi.ImageRef img : m.images) {
             TextView image = new TextView(this);
-            StringBuilder label = new StringBuilder("🖼 ").append(TextUtils.isEmpty(img.name) ? "图片" : img.name);
-            if (img.bytes > 0) label.append(" · ").append(formatFileSize(img.bytes));
-            if (img.width > 0 && img.height > 0) label.append(" · ").append(img.width).append("×").append(img.height);
-            label.append(" · 点击下载");
-            image.setText(label.toString());
+            StringBuilder imageLabel = new StringBuilder("🖼 ").append(TextUtils.isEmpty(img.name) ? "图片" : img.name);
+            if (img.bytes > 0) imageLabel.append(" · ").append(formatFileSize(img.bytes));
+            if (img.width > 0 && img.height > 0) imageLabel.append(" · ").append(img.width).append("×").append(img.height);
+            imageLabel.append(" · 点击下载");
+            image.setText(imageLabel.toString());
             image.setTextSize(13);
             image.setTextColor(getColor(R.color.teal));
             image.setPadding(dp(10), dp(6), dp(10), dp(6));
@@ -1361,7 +1361,6 @@ public class SessionDetailActivity extends AppCompatActivity {
             case DownloadManager.ERROR_FILE_ERROR: return "写入文件失败";
             case DownloadManager.ERROR_HTTP_DATA_ERROR: return "网络传输中断";
             case DownloadManager.ERROR_UNHANDLED_HTTP_CODE: return "电脑端返回了未处理的 HTTP 状态";
-            case DownloadManager.ERROR_HTTP_CODE: return "电脑端返回 HTTP 错误";
             case DownloadManager.ERROR_TOO_MANY_REDIRECTS: return "重定向过多";
             case DownloadManager.ERROR_CANNOT_RESUME: return "无法继续下载";
             default: return "未知错误（" + reason + "）";

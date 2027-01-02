@@ -17,6 +17,7 @@ dsh plugin --profile web add "<app>\bridge\dsh-plugin"
 ## 限制
 
 - 只绑定 `127.0.0.1`，所有 `/send` 请求必须带 `Authorization: Bearer <token>`。
-- 只支持向普通顶层会话发送文本，不支持子代理、归档会话或附件。
+- 只支持向普通顶层会话发送文本或单个附件；不支持子代理与归档会话。附件接口一次处理一个文件/图片（可带文字说明），依赖 DSH 自带的 `fileUploads` 服务。
 - 投递成功只代表目标会话的收件箱接受了消息；模型是否回答、何时回答取决于 DSH 自己的运行状态。
 - 同端口还提供 `GET /models`（透传 `modelController.catalog()`，返回与 WebUI 同源的模型/思考强度目录）与 `POST /select-model`（调用 `sessionController.selectModel` 切换当前会话模型，并像 WebUI 一样保存默认选择）。两者都需要同一个 `Authorization: Bearer <token>`，模型切换仅支持非子代理的 DSH 会话。
+- `POST /send-attachment?sessionId=...&requestId=...&kind=image|file&name=...&mediaType=...&text=...`：请求体是原始文件字节（`application/octet-stream`，上限 100 MB）。桥先调用 `ctx.fileUploads.uploadStream` / `uploadImageStream` 取得同会话的 staged `receiptId`，再用 `content: [文字?, { type: 'file', receiptId }]` 调用 `sessionController.prompt(mode: 'queue')`，把附件真正写入当前会话。图片类型仅支持 `image/png`、`image/jpeg`、`image/webp`、`image/gif`，由 DSH 归一化后入库。若当前 DSH 没有 `fileUploads` 服务会返回 503 `UPLOAD_UNAVAILABLE`。
