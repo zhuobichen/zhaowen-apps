@@ -92,6 +92,16 @@ public class SendQueueService extends Service {
         return base;
     }
 
+    private String baseFor(Prefs prefs, Prefs.Computer c) {
+        if (c == null) return activeBase(prefs);
+        String base = c.activeServer;
+        if (base == null || base.isEmpty()) {
+            List<String> servers = prefs.serverList(c);
+            base = servers.isEmpty() ? "" : servers.get(0);
+        }
+        return base;
+    }
+
     private void processQueue() {
         if (!processing.compareAndSet(false, true)) return;
         boolean retryable = false;
@@ -102,12 +112,20 @@ public class SendQueueService extends Service {
                 return;
             }
             Prefs prefs = new Prefs(this);
-            String base = activeBase(prefs);
-            String token = prefs.token();
             for (SendStore.Pending p : queue) {
+                Prefs.Computer comp = p.computerId != null && !p.computerId.isEmpty()
+                        ? prefs.computer(p.computerId) : prefs.activeComputer();
+                String base = baseFor(prefs, comp);
+                String token = comp != null ? comp.deviceToken : prefs.token();
                 DshApi.SendResult result;
                 List<SendStore.Attachment> attachments = SendStore.attachmentsOf(p);
-                if (!attachments.isEmpty()) {
+                if (comp == null && p.computerId != null && !p.computerId.isEmpty()) {
+                    result = new DshApi.SendResult();
+                    result.ok = false;
+                    result.code = "COMPUTER_REMOVED";
+                    result.state = "failed";
+                    result.error = "原来配对的电脑已从本机移除";
+                } else if (!attachments.isEmpty()) {
                     result = DshApi.sendAttachments(base, token, p.source, p.sessionId, p.text, attachments, p.requestId);
                 } else {
                     result = DshApi.send(base, token, p.source, p.sessionId, p.text, p.requestId);
@@ -119,6 +137,7 @@ public class SendQueueService extends Service {
                     o.requestId = p.requestId;
                     o.source = p.source;
                     o.sessionId = p.sessionId;
+                    o.computerId = p.computerId == null ? "" : p.computerId;
                     o.text = p.text;
                     applyLegacyAttachmentFields(o, attachments);
                     o.attachmentsJson = SendStore.encodeAttachments(attachments);
@@ -134,6 +153,7 @@ public class SendQueueService extends Service {
                     o.requestId = p.requestId;
                     o.source = p.source;
                     o.sessionId = p.sessionId;
+                    o.computerId = p.computerId == null ? "" : p.computerId;
                     o.text = p.text;
                     applyLegacyAttachmentFields(o, attachments);
                     o.attachmentsJson = SendStore.encodeAttachments(attachments);

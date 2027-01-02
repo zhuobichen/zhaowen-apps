@@ -19,8 +19,8 @@ android {
         applicationId = "com.zhaowen.dshmonitor"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.7.0"
+        versionCode = 10
+        versionName = "0.8.0"
 
         buildConfigField("String", "DEFAULT_SERVERS", "\"\"")
         buildConfigField("String", "DEFAULT_TOKEN", "\"\"")

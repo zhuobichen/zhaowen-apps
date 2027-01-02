@@ -1801,6 +1801,25 @@ function wireUi() {
   })
 }
 
+async function refreshBalance() {
+  const label = $('balance-text')
+  const pill = $('balance-pill')
+  if (!label) return
+  try {
+    const b = await jsonFetch('/api/balance')
+    if (b && b.available) {
+      label.textContent = `余额 ${b.amount}`
+      if (pill) pill.title = b.line || 'DeepSeek 余额'
+    } else {
+      label.textContent = '余额未读取'
+      if (pill) pill.title = (b && b.line) || '电脑端需安装并加载 DSH 余额插件'
+    }
+  } catch {
+    label.textContent = '余额不可用'
+    if (pill) pill.title = '读取 DeepSeek 余额失败'
+  }
+}
+
 async function boot() {
   wireUi()
   renderNotifyStatus()
@@ -1830,6 +1849,8 @@ async function boot() {
     /* ignore */
   }
   refreshDevices()
+  refreshBalance()
+  setInterval(refreshBalance, 30000)
   setInterval(tick, 1000)
 }
 

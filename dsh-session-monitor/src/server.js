@@ -19,6 +19,7 @@ import { codexHome } from './codex.js'
 import { createSender, validateSendRequest, callDshBridge, sendDshAttachmentViaBridge, sendDshAttachmentsViaBridge } from './send.js'
 import { resolveSessionFile } from './history.js'
 import { DshMetadata, dshHomeFromSessionsRoot } from './dsh-meta.js'
+import { readDshBalance } from './balance.js'
 import { DeviceStore, rolePermissions } from './devices.js'
 import { ReceiptStore } from './receipts.js'
 import { CompletionFeed } from './completions.js'
@@ -628,6 +629,12 @@ export function createHttpServer(token, version = '0.0.0') {
       sendJson(res, 200, lastSnapshot)
       return
     }
+    // 本机窗口的 DeepSeek 余额（只读 DSH 余额插件落盘的读数，不直接请求余额 API）
+    if (method === 'GET' && url.pathname === '/api/balance') {
+      if (!requireLocal()) return
+      sendJson(res, 200, readDshBalance({ dshHome: currentDshHome() }))
+      return
+    }
     // 手机 App 用的精简快照：不带本机路径 cwd，只保留展示与通知需要的字段
     if (method === 'GET' && url.pathname === '/api/mobile/snapshot') {
       const snap = lastSnapshot
@@ -698,6 +705,15 @@ export function createHttpServer(token, version = '0.0.0') {
             })),
           }
       sendJson(res, 200, compact)
+      return
+    }
+    // 手机端余额：读取该电脑 DSH 余额插件的当前读数（需要「可阅读」权限）
+    if (method === 'GET' && url.pathname === '/api/mobile/balance') {
+      if (!perms.read) {
+        fail(403, 'FORBIDDEN', '该设备没有查看余额的权限（需要「可阅读」权限）')
+        return
+      }
+      sendJson(res, 200, readDshBalance({ dshHome: currentDshHome() }))
       return
     }
     // 手机端：结束事件游标（断线重连补通知；首次不带 since 只建基线）

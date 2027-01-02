@@ -61,11 +61,13 @@ public class SessionDetailActivity extends AppCompatActivity {
     public static final String EXTRA_SESSION_ID = "sessionId";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_WORKSPACE = "workspace";
+    public static final String EXTRA_COMPUTER_ID = "computerId";
 
     private static final long POLL_MS = 1000;
     private static final int PAGE_SIZE = 60;
 
     private Prefs prefs;
+    private String computerId = "";
     private String source;
     private String sessionId;
     private String workspace;
@@ -151,6 +153,9 @@ public class SessionDetailActivity extends AppCompatActivity {
         setContentView(R.layout.activity_session);
         prefs = new Prefs(this);
         Intent intent = getIntent();
+        String targetComputer = intent.getStringExtra(EXTRA_COMPUTER_ID);
+        if (targetComputer != null && !targetComputer.isEmpty()) prefs.setActiveComputer(targetComputer);
+        computerId = prefs.activeComputerId();
         source = intent.getStringExtra(EXTRA_SOURCE);
         if (source == null || source.isEmpty()) source = "dsh";
         sessionId = intent.getStringExtra(EXTRA_SESSION_ID);
@@ -353,6 +358,8 @@ public class SessionDetailActivity extends AppCompatActivity {
         for (LocalEcho e : localEchoes) byId.put(e.requestId, e);
         for (SendStore.Pending p : SendStore.pending(this)) {
             if (!source.equals(p.source) || !sessionId.equals(p.sessionId)) continue;
+            String pComputer = p.computerId == null || p.computerId.isEmpty() ? prefs.activeComputerId() : p.computerId;
+            if (!pComputer.equals(computerId)) continue;
             LocalEcho e = byId.get(p.requestId);
             if (e == null) {
                 e = new LocalEcho();
@@ -370,6 +377,8 @@ public class SessionDetailActivity extends AppCompatActivity {
         }
         for (SendStore.Outcome o : SendStore.outcomes(this)) {
             if (!source.equals(o.source) || !sessionId.equals(o.sessionId)) continue;
+            String oComputer = o.computerId == null || o.computerId.isEmpty() ? prefs.activeComputerId() : o.computerId;
+            if (!oComputer.equals(computerId)) continue;
             LocalEcho e = byId.get(o.requestId);
             if (e == null) {
                 e = new LocalEcho();
@@ -900,6 +909,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         pending.requestId = requestId;
         pending.source = source;
         pending.sessionId = sessionId;
+        pending.computerId = computerId;
         pending.text = text;
         pending.at = echo.at;
         pending.attachmentsJson = SendStore.encodeAttachments(atts);

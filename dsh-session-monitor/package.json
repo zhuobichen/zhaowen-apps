@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-monitor",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "监视 DeepSeek Harness 与 Codex 会话：运行中/全部未归档会话、实时进展、Markdown 历史与发送、完成通知。",
   "type": "module",

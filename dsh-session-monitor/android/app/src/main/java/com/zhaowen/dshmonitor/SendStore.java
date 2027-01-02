@@ -23,6 +23,7 @@ public class SendStore {
         public String requestId = "";
         public String source = "dsh";
         public String sessionId = "";
+        public String computerId = "";
         public String text = "";
         public long at;
         public String attachmentPath = "";
@@ -37,6 +38,7 @@ public class SendStore {
         public String requestId = "";
         public String source = "dsh";
         public String sessionId = "";
+        public String computerId = "";
         public String text = "";
         public String state = "";
         public String error = "";
@@ -151,6 +153,7 @@ public class SendStore {
                 p.requestId = o.optString("requestId", "");
                 p.source = o.optString("source", "dsh");
                 p.sessionId = o.optString("sessionId", "");
+                p.computerId = o.optString("computerId", "");
                 p.text = o.optString("text", "");
                 p.at = o.optLong("at", 0);
                 p.attachmentPath = o.optString("attachmentPath", "");
@@ -173,6 +176,7 @@ public class SendStore {
                 o.put("requestId", p.requestId);
                 o.put("source", p.source);
                 o.put("sessionId", p.sessionId);
+                o.put("computerId", p.computerId == null ? "" : p.computerId);
                 o.put("text", p.text);
                 o.put("at", p.at);
                 o.put("attachmentPath", p.attachmentPath);
@@ -214,6 +218,7 @@ public class SendStore {
                 x.requestId = o.optString("requestId", "");
                 x.source = o.optString("source", "dsh");
                 x.sessionId = o.optString("sessionId", "");
+                x.computerId = o.optString("computerId", "");
                 x.text = o.optString("text", "");
                 x.state = o.optString("state", "failed");
                 x.error = o.optString("error", "");
@@ -244,6 +249,7 @@ public class SendStore {
                 j.put("requestId", o.requestId);
                 j.put("source", o.source);
                 j.put("sessionId", o.sessionId);
+                j.put("computerId", o.computerId == null ? "" : o.computerId);
                 j.put("text", o.text);
                 j.put("state", o.state);
                 j.put("error", o.error);
@@ -272,6 +278,7 @@ public class SendStore {
                 j.put("requestId", o.requestId);
                 j.put("source", o.source);
                 j.put("sessionId", o.sessionId);
+                j.put("computerId", o.computerId == null ? "" : o.computerId);
                 j.put("text", o.text);
                 j.put("state", o.state);
                 j.put("error", o.error);

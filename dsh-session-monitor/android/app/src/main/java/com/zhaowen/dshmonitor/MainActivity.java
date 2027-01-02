@@ -47,12 +47,14 @@ import java.util.Set;
 import java.util.TreeSet;
 
 public class MainActivity extends AppCompatActivity {
+    public static final String EXTRA_SWITCH_COMPUTER = "switchComputerId";
     private Prefs prefs;
-    private TextView pill, banner, countRunning, countDone, footInfo, tabDsh, tabCodex;
+    private TextView pill, banner, countRunning, countDone, footInfo, tabDsh, tabCodex, balanceText;
     private LinearLayout listRunning, listDone;
     private EditText searchInput;
     private CheckBox chkAbnormal;
     private MaterialButton foldAll;
+    private MaterialButton btnComputer;
     private String activeSource = "dsh";
     private final Set<String> filteredCollapsed = new HashSet<>();
     private final Set<String> collapsedGroups = new HashSet<>();
@@ -65,6 +67,7 @@ public class MainActivity extends AppCompatActivity {
     private Boolean lastFresh = null;
     private boolean pairingDialogShowing = false;
     private boolean promptedOnce = false;
+    private long lastBalanceFetch = 0;
     private static final int GROUP_PAGE = 50;
 
     private final Runnable tick = new Runnable() {
@@ -72,6 +75,7 @@ public class MainActivity extends AppCompatActivity {
             for (Runnable r : tickers) {
                 try { r.run(); } catch (Exception ignored) { }
             }
+            maybeRefreshBalance();
             refreshHeader();
             handler.postDelayed(this, 1000);
         }
@@ -81,6 +85,7 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         prefs = new Prefs(this);
+        applyIntentSwitch(getIntent());
         if (!SendStore.pending(this).isEmpty()) SendQueueService.start(this);
         pill = findViewById(R.id.pill);
         banner = findViewById(R.id.banner);
@@ -92,6 +97,8 @@ public class MainActivity extends AppCompatActivity {
         footInfo = findViewById(R.id.footInfo);
         tabDsh = findViewById(R.id.tabDsh);
         tabCodex = findViewById(R.id.tabCodex);
+        btnComputer = findViewById(R.id.btnComputer);
+        balanceText = findViewById(R.id.balanceText);
         searchInput = findViewById(R.id.searchInput);
         chkAbnormal = findViewById(R.id.chkAbnormal);
         activeSource = prefs.sourceTab();
@@ -99,6 +106,7 @@ public class MainActivity extends AppCompatActivity {
         tabDsh.setOnClickListener(v -> switchSource("dsh"));
         tabCodex.setOnClickListener(v -> switchSource("codex"));
         findViewById(R.id.btnSettings).setOnClickListener(v -> showSettings());
+        btnComputer.setOnClickListener(v -> showComputerSwitcher());
         banner.setOnClickListener(v -> {
             if (!prefs.isPaired() || prefs.lastError().contains("401") || prefs.lastError().contains("配对")) promptPairing(false);
         });
@@ -130,6 +138,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        lastBalanceFetch = 0;
         if (prefs.isPaired()) ensureService();
         else if (!promptedOnce) {
             promptedOnce = true;
@@ -140,6 +149,27 @@ public class MainActivity extends AppCompatActivity {
         refreshHeader();
         handler.removeCallbacks(tick);
         handler.post(tick);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyIntentSwitch(intent);
+        lastFresh = null;
+        lastBalanceFetch = 0;
+        renderedSignature = "";
+        if (prefs.isPaired()) ensureService();
+        refreshHeader();
+        renderSnapshot(true);
+    }
+
+    private void applyIntentSwitch(Intent intent) {
+        if (intent == null) return;
+        String cid = intent.getStringExtra(EXTRA_SWITCH_COMPUTER);
+        if (cid != null && !cid.isEmpty()) {
+            prefs.setActiveComputer(cid);
+            intent.removeExtra(EXTRA_SWITCH_COMPUTER);
+        }
     }
 
     @Override protected void onPause() {
@@ -301,7 +331,123 @@ public class MainActivity extends AppCompatActivity {
                 : (fresh && !server.isEmpty()
                     ? "每 4 秒同步 · " + (serverName.isEmpty() ? hostOf(server) : serverName) + " · " + roleLabel(prefs.deviceRole())
                     : "每 4 秒同步 · " + (serverName.isEmpty() ? hostOf(server) : serverName)));
+        int computerCount = prefs.computers().size();
+        String computerLabel = !paired ? "未连接" : (serverName.isEmpty() ? hostOf(server) : serverName);
+        btnComputer.setText("电脑：" + computerLabel + (computerCount > 1 ? "（共 " + computerCount + " 台）" : "") + " ▾");
+        updateBalanceUi();
         renderSnapshot(false);
+    }
+
+    private static String ageText(long ms) {
+        long minutes = Math.round(Math.max(0, ms) / 60_000.0);
+        if (minutes < 1) return "刚刚";
+        if (minutes < 60) return minutes + " 分钟前";
+        long hours = Math.round(minutes / 60.0);
+        if (hours < 48) return hours + " 小时前";
+        return Math.round(hours / 24.0) + " 天前";
+    }
+
+    private void updateBalanceUi() {
+        if (balanceText == null) return;
+        if (!prefs.isPaired()) {
+            balanceText.setVisibility(View.GONE);
+            return;
+        }
+        String raw = prefs.balanceJson();
+        if (raw == null || raw.trim().isEmpty()) {
+            balanceText.setVisibility(View.GONE);
+            return;
+        }
+        try {
+            JSONObject b = new JSONObject(raw);
+            boolean available = b.optBoolean("available", false);
+            String line = b.optString("line", "");
+            if (available) {
+                String amount = b.optString("amount", "");
+                long at = b.optLong("atMs", 0);
+                line = "DeepSeek 余额 " + amount + (at > 0 ? " · " + ageText(System.currentTimeMillis() - at) : "");
+                balanceText.setTextColor(getColor(R.color.teal));
+            } else {
+                if (line.isEmpty()) line = "DeepSeek 余额未读取（电脑端需安装 DSH 余额插件）";
+                balanceText.setTextColor(getColor(R.color.ink2));
+            }
+            if (prefs.computers().size() > 1 && !prefs.serverName().isEmpty()) line += " · " + prefs.serverName();
+            balanceText.setText(line);
+            balanceText.setVisibility(View.VISIBLE);
+        } catch (Exception e) {
+            balanceText.setVisibility(View.GONE);
+        }
+    }
+
+    private void maybeRefreshBalance() {
+        if (!prefs.isPaired()) return;
+        long now = System.currentTimeMillis();
+        if (now - lastBalanceFetch < 15000) return;
+        lastBalanceFetch = now;
+        final String cid = prefs.activeComputerId();
+        String base = prefs.activeServer();
+        if (base == null || base.isEmpty()) {
+            List<String> servers = prefs.serverList();
+            base = servers.isEmpty() ? "" : servers.get(0);
+        }
+        final String finalBase = base == null ? "" : base;
+        final String token = prefs.token();
+        if (cid.isEmpty() || finalBase.isEmpty() || token.isEmpty()) return;
+        new Thread(() -> {
+            DshApi.BalanceResult b = DshApi.fetchBalance(finalBase, token);
+            if (!b.ok) return;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("available", b.available);
+                o.put("kind", b.kind == null ? "" : b.kind);
+                o.put("amount", b.amount == null ? "" : b.amount);
+                o.put("atMs", b.atMs);
+                o.put("note", b.note == null ? "" : b.note);
+                o.put("line", b.line == null ? "" : b.line);
+                o.put("fetchedAt", System.currentTimeMillis());
+                prefs.setComputerBalanceJson(cid, o.toString());
+            } catch (Exception ignored) { }
+        }, "dsh-balance").start();
+    }
+
+    private void showComputerSwitcher() {
+        final List<Prefs.Computer> list = prefs.computers();
+        if (list.isEmpty()) {
+            promptPairing(false);
+            return;
+        }
+        final String activeId = prefs.activeComputerId();
+        String[] labels = new String[list.size()];
+        int checked = 0;
+        for (int i = 0; i < list.size(); i++) {
+            Prefs.Computer c = list.get(i);
+            String base = c.activeServer == null ? "" : c.activeServer;
+            if (base.isEmpty()) {
+                List<String> urls = prefs.serverList(c);
+                base = urls.isEmpty() ? "" : urls.get(0);
+            }
+            labels[i] = (c.id.equals(activeId) ? "● " : "○ ") + (c.serverName.isEmpty() ? hostOf(base) : c.serverName)
+                    + " · " + roleLabel(c.role) + "\n" + base;
+            if (c.id.equals(activeId)) checked = i;
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("切换电脑（后台同时监控全部 " + list.size() + " 台）")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which < 0 || which >= list.size()) return;
+                    Prefs.Computer c = list.get(which);
+                    prefs.setActiveComputer(c.id);
+                    lastFresh = null;
+                    lastBalanceFetch = 0;
+                    renderedSignature = "";
+                    if (prefs.monitorEnabled()) ensureService();
+                    refreshHeader();
+                    renderSnapshot(true);
+                    Toast.makeText(this, "已切换到 " + (c.serverName.isEmpty() ? hostOf(c.activeServer) : c.serverName), Toast.LENGTH_SHORT).show();
+                })
+                .setNeutralButton("添加另一台电脑", (d, w) -> promptPairing(false))
+                .setNegativeButton("关闭", null)
+                .show();
     }
 
     private boolean isQuiet(JSONObject o) {
@@ -669,9 +815,12 @@ public class MainActivity extends AppCompatActivity {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_pairing, null);
         EditText editUrl = view.findViewById(R.id.editPairUrl);
         EditText editCode = view.findViewById(R.id.editPairCode);
-        String prefill = prefs.activeServer();
-        if (prefill.isEmpty()) prefill = prefs.serversRaw();
-        if (prefill.isEmpty()) prefill = BuildConfig.DEFAULT_SERVERS;
+        String prefill = "";
+        if (prefs.computers().isEmpty()) {
+            prefill = prefs.activeServer();
+            if (prefill.isEmpty()) prefill = prefs.serversRaw();
+            if (prefill.isEmpty()) prefill = BuildConfig.DEFAULT_SERVERS;
+        }
         editUrl.setText(prefill == null ? "" : prefill);
         final AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("连接电脑")
@@ -733,7 +882,7 @@ public class MainActivity extends AppCompatActivity {
                 renderedSignature = "";
                 try { pairingDialog.dismiss(); } catch (Exception ignored) { }
                 if (prefs.monitorEnabled()) ensureService();
-                Toast.makeText(this, "已连接 " + serverName + " · 默认只有监视权限", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "已连接 " + serverName + " · 默认只有监视权限，可在主页顶部切换电脑", Toast.LENGTH_LONG).show();
                 renderSnapshot(true);
                 refreshHeader();
             });
@@ -745,15 +894,27 @@ public class MainActivity extends AppCompatActivity {
         TextView textPaired = view.findViewById(R.id.textPaired);
         SwitchCompat switchMonitor = view.findViewById(R.id.switchMonitor);
         MaterialButton btnRepair = view.findViewById(R.id.btnRepair);
+        MaterialButton btnAddComputer = view.findViewById(R.id.btnAddComputer);
         MaterialButton btnBattery = view.findViewById(R.id.btnBattery);
         MaterialButton btnClose = view.findViewById(R.id.btnClose);
-        if (prefs.isPaired()) {
-            textPaired.setText("已配对\n电脑：" + (prefs.serverName().isEmpty() ? "—" : prefs.serverName())
-                    + "\n地址：" + prefs.activeServer()
-                    + "\n设备：" + (prefs.deviceName().isEmpty() ? "本机" : prefs.deviceName())
-                    + "\n权限：" + roleLabel(prefs.deviceRole()));
+        List<Prefs.Computer> computerList = prefs.computers();
+        btnRepair.setText("移除当前电脑 / 重新配对");
+        if (!computerList.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("已连接 ").append(computerList.size()).append(" 台电脑（后台同时监控，主页顶部可切换）\n");
+            String activeId = prefs.activeComputerId();
+            for (Prefs.Computer c : computerList) {
+                sb.append(c.id.equals(activeId) ? "● " : "○ ")
+                        .append(c.serverName.isEmpty() ? "（未命名）" : c.serverName)
+                        .append(" · ").append(roleLabel(c.role)).append("\n   ")
+                        .append(c.urls).append("\n");
+            }
+            sb.append("\n当前设备：").append(prefs.deviceName().isEmpty() ? "本机" : prefs.deviceName())
+                    .append(" · 权限：").append(roleLabel(prefs.deviceRole()))
+                    .append("\n\n另一台电脑需要：运行本会话监视器并生成配对码，手机与它网络互通（同一 Wi-Fi 或 Tailscale）；看历史/发消息/传附件需安装最新 DSH 桥插件；显示余额需安装并加载 DSH 余额插件。");
+            textPaired.setText(sb.toString());
         } else {
-            textPaired.setText("还没有连接电脑。\n点「重新配对 / 取消本机配对」输入电脑地址与一次性配对码。");
+            textPaired.setText("还没有连接电脑。\n点「添加另一台电脑」输入电脑地址与一次性配对码。");
         }
         switchMonitor.setChecked(prefs.monitorEnabled());
 
@@ -766,22 +927,32 @@ public class MainActivity extends AppCompatActivity {
         });
         btnBattery.setOnClickListener(v -> openBatterySettings());
         btnClose.setOnClickListener(v -> dialog.dismiss());
+        btnAddComputer.setOnClickListener(v -> {
+            dialog.dismiss();
+            promptPairing(false);
+        });
         btnRepair.setOnClickListener(v -> {
             dialog.dismiss();
             if (prefs.isPaired()) {
                 new MaterialAlertDialogBuilder(this)
-                        .setTitle("取消本机配对？")
-                        .setMessage("会清除这台手机保存的设备凭据，之后需要重新输入电脑地址和一次性配对码。电脑端的设备记录不会自动撤销，可在电脑窗口 设置 里单独撤销。")
-                        .setPositiveButton("取消配对", (d, w) -> {
+                        .setTitle("移除当前电脑？")
+                        .setMessage("会移除「" + (prefs.serverName().isEmpty() ? "当前电脑" : prefs.serverName())
+                                + "」的设备凭据；其它已连接电脑不受影响。电脑端的设备记录不会自动撤销，可在电脑窗口 设置 里单独撤销。")
+                        .setPositiveButton("移除当前电脑", (d, w) -> {
                             prefs.clearPairing();
-                            stopService(new Intent(this, MonitorService.class));
                             lastFresh = null;
+                            lastBalanceFetch = 0;
                             renderedSignature = "";
                             renderSnapshot(true);
                             refreshHeader();
-                            promptPairing(false);
+                            if (prefs.isPaired()) {
+                                if (prefs.monitorEnabled()) ensureService();
+                            } else {
+                                stopService(new Intent(this, MonitorService.class));
+                                promptPairing(false);
+                            }
                         })
-                        .setNegativeButton("保留", null)
+                        .setNegativeButton("取消", null)
                         .show();
             } else {
                 promptPairing(false);

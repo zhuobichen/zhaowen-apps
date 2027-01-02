@@ -22,6 +22,15 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:lineSpacingExtra="2dp"
+        android:text="连接另一台电脑：那台电脑也要运行本会话监视器（电脑端）并生成配对码，手机与它网络互通（同一 Wi-Fi 或 Tailscale）。要在那台电脑上看历史/发消息/传附件，需安装最新版 DSH 桥插件；要显示余额，需安装并加载 DSH 余额插件。连接后可在主页顶部切换电脑，多台会同时监控。"
+        android:textColor="@color/ink2"
+        android:textSize="13sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
         android:layout_marginTop="14dp"
         android:text="电脑地址"
         android:textColor="@color/ink"

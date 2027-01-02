@@ -195,6 +195,68 @@ public class DshApi {
         public long bytes;
     }
 
+    public static class BalanceResult {
+        public boolean ok;
+        public boolean available;
+        public String kind = "";
+        public String amount = "";
+        public double total;
+        public long atMs;
+        public String note = "";
+        public String line = "";
+        public String error = "";
+        public String code = "";
+    }
+
+    /** 读取电脑端 DSH 余额插件落盘的当前读数；不直接访问 DeepSeek 余额 API。 */
+    public static BalanceResult fetchBalance(String base, String token) {
+        BalanceResult result = new BalanceResult();
+        if (base == null || base.isEmpty()) {
+            result.error = "未配置电脑地址";
+            result.code = "NO_SERVER";
+            return result;
+        }
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/api/mobile/balance").openConnection();
+            c.setConnectTimeout(3500);
+            c.setReadTimeout(8000);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("Authorization", "Bearer " + token);
+            int code = c.getResponseCode();
+            InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            JSONObject obj = null;
+            try {
+                obj = new JSONObject(body);
+            } catch (Exception ignored) { }
+            if (obj != null) {
+                result.ok = code == 200 && obj.optBoolean("ok", false);
+                result.available = obj.optBoolean("available", false);
+                result.kind = obj.optString("kind", "");
+                result.amount = obj.optString("amount", "");
+                result.total = obj.optDouble("total", 0);
+                result.atMs = obj.optLong("atMs", 0);
+                result.note = obj.optString("note", "");
+                result.line = obj.optString("line", "");
+                result.code = obj.optString("code", "");
+                result.error = obj.optString("error", "");
+                if (!result.ok && result.error.isEmpty()) result.error = "HTTP " + code;
+                return result;
+            }
+            result.error = "HTTP " + code;
+            result.code = "HTTP_" + code;
+            return result;
+        } catch (Exception e) {
+            result.ok = false;
+            result.error = e.getMessage() == null || e.getMessage().isEmpty() ? e.getClass().getSimpleName() : e.getMessage();
+            result.code = "BALANCE_UNREACHABLE";
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     public static class PairInfo {
         public boolean ok;
         public String error = "";

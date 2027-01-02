@@ -107,33 +107,58 @@ public class MonitorService extends Service {
     }
 
     private void doPoll() {
-        List<String> servers = prefs.serverList();
-        if (servers.isEmpty()) {
+        List<Prefs.Computer> computers = prefs.computers();
+        if (computers.isEmpty()) {
             prefs.setLastError("未配置电脑地址");
-            updateOngoing("未配置电脑地址 · 点开设置");
+            updateOngoing("未连接电脑 · 点开设置配对");
             return;
         }
-        DshApi.Result result = DshApi.fetch(servers, prefs.token());
-        if (!result.ok) {
-            prefs.setLastError(result.error);
-            updateOngoing("连接不上电脑 · 重试中");
-            return;
+        int online = 0;
+        int runningTotal = 0;
+        for (Prefs.Computer c : computers) {
+            List<String> servers = prefs.serverList(c);
+            if (servers.isEmpty()) {
+                prefs.setComputerLastError(c.id, "未配置电脑地址");
+                continue;
+            }
+            DshApi.Result result = DshApi.fetch(servers, c.deviceToken);
+            if (!result.ok) {
+                prefs.setComputerLastError(c.id, result.error);
+                continue;
+            }
+            DshApi.Snapshot snap = result.snapshot;
+            long now = System.currentTimeMillis();
+            prefs.setComputerLastError(c.id, "");
+            prefs.setComputerLastOkAt(c.id, now);
+            prefs.setComputerActiveServer(c.id, snap.server);
+            if (snap.loading) continue;
+            prefs.setComputerLastSnapshot(c.id, toJson(snap, now));
+            DshApi.BalanceResult bal = DshApi.fetchBalance(snap.server, c.deviceToken);
+            if (bal.ok) prefs.setComputerBalanceJson(c.id, balanceToJson(bal));
+            checkEvents(c, snap);
+            online++;
+            runningTotal += snap.running.size();
         }
-        DshApi.Snapshot snap = result.snapshot;
-        if (snap.loading) {
-            prefs.setLastError("");
-            prefs.setLastOkAt(System.currentTimeMillis());
-            prefs.setActiveServer(snap.server);
-            updateOngoing("正在读取电脑上的会话…");
-            return;
+        String activeName = prefs.serverName();
+        updateOngoing(online + "/" + computers.size() + " 台电脑在线"
+                + (runningTotal > 0 ? " · 运行中 " + runningTotal : "")
+                + (activeName.isEmpty() ? "" : " · 当前 " + activeName));
+    }
+
+    private String balanceToJson(DshApi.BalanceResult b) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("available", b.available);
+            o.put("kind", b.kind == null ? "" : b.kind);
+            o.put("amount", b.amount == null ? "" : b.amount);
+            o.put("atMs", b.atMs);
+            o.put("note", b.note == null ? "" : b.note);
+            o.put("line", b.line == null ? "" : b.line);
+            o.put("fetchedAt", System.currentTimeMillis());
+            return o.toString();
+        } catch (Exception e) {
+            return "";
         }
-        long now = System.currentTimeMillis();
-        prefs.setLastError("");
-        prefs.setLastOkAt(now);
-        prefs.setActiveServer(snap.server);
-        prefs.setLastSnapshot(toJson(snap, now));
-        checkEvents(snap);
-        updateOngoing("运行中 " + snap.running.size() + " · " + hostOf(snap.server));
     }
 
     private static String hostOf(String url) {
@@ -227,41 +252,50 @@ public class MonitorService extends Service {
         }
     }
 
-    /** 通过服务端结束事件游标补收通知：断线重连不会漏，首次配对只建基线。 */
-    private void checkEvents(DshApi.Snapshot snap) {
-        long cursor = prefs.lastEventId();
-        DshApi.EventsResult ev = DshApi.fetchEvents(snap.server, prefs.token(), cursor);
+    /** 通过服务端结束事件游标补收通知：断线重连不会漏，首次配对只建基线；每台电脑独立游标。 */
+    private void checkEvents(Prefs.Computer c, DshApi.Snapshot snap) {
+        long cursor = prefs.lastEventId(c.id);
+        DshApi.EventsResult ev = DshApi.fetchEvents(snap.server, c.deviceToken, cursor);
         if (!ev.ok) return;
         if (cursor < 0 || ev.baseline) {
-            prefs.setLastEventId(ev.latestId);
+            prefs.setComputerLastEventId(c.id, ev.latestId);
             return;
         }
         if (ev.items.isEmpty()) {
-            if (ev.latestId > cursor) prefs.setLastEventId(ev.latestId);
+            if (ev.latestId > cursor) prefs.setComputerLastEventId(c.id, ev.latestId);
             return;
         }
         if (ev.items.size() > 3) {
-            notifySummary(ev.items);
+            notifySummary(c, ev.items);
         } else {
-            for (DshApi.EventItem it : ev.items) notifyCompleted(it);
+            for (DshApi.EventItem it : ev.items) notifyCompleted(c, it);
         }
-        prefs.setLastEventId(Math.max(ev.latestId, cursor));
+        prefs.setComputerLastEventId(c.id, Math.max(ev.latestId, cursor));
     }
 
-    private PendingIntent detailIntent(DshApi.EventItem it, int requestCode) {
+    private int notificationKey(Prefs.Computer c, DshApi.EventItem it) {
+        return (c.id + "|" + it.source + "|" + it.sessionId + "|" + it.id).hashCode() & 0x7fffffff;
+    }
+
+    private PendingIntent detailIntent(Prefs.Computer c, DshApi.EventItem it, int requestCode) {
         Intent open = new Intent(this, SessionDetailActivity.class);
         open.putExtra(SessionDetailActivity.EXTRA_SOURCE, it.source);
         open.putExtra(SessionDetailActivity.EXTRA_SESSION_ID, it.sessionId);
         open.putExtra(SessionDetailActivity.EXTRA_TITLE, it.title);
         open.putExtra(SessionDetailActivity.EXTRA_WORKSPACE, it.workspace);
+        open.putExtra(SessionDetailActivity.EXTRA_COMPUTER_ID, c.id);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        open.setData(Uri.parse("dsm://session/" + it.source + "/" + it.sessionId + "/" + it.id));
+        open.setData(Uri.parse("dsm://session/" + Uri.encode(c.id) + "/" + it.source + "/" + it.sessionId + "/" + it.id));
         return PendingIntent.getActivity(this, requestCode, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private void notifyCompleted(DshApi.EventItem it) {
+    private String computerTag(Prefs.Computer c) {
+        return prefs.computers().size() > 1 && c.serverName != null && !c.serverName.isEmpty() ? "[" + c.serverName + "] " : "";
+    }
+
+    private void notifyCompleted(Prefs.Computer c, DshApi.EventItem it) {
         String sourceTag = "codex".equals(it.source) ? "[Codex] " : "";
-        String title = sourceTag + DshApi.kindLabel(it.reason) + " · " + it.title;
+        String title = computerTag(c) + sourceTag + DshApi.kindLabel(it.reason) + " · " + it.title;
         StringBuilder body = new StringBuilder();
         if (it.workspace != null && !it.workspace.isEmpty()) body.append(it.workspace);
         if (it.hasDuration) {
@@ -269,6 +303,7 @@ public class MonitorService extends Service {
             body.append("用时 ").append(DshApi.formatDuration(it.durationMs));
         }
         if (body.length() == 0) body.append(it.title);
+        int key = notificationKey(c, it);
         Notification n = new NotificationCompat.Builder(this, CHANNEL_DONE)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle(title)
@@ -276,18 +311,18 @@ public class MonitorService extends Service {
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
-                .setContentIntent(detailIntent(it, (int) (it.id % 1000000)))
+                .setContentIntent(detailIntent(c, it, key))
                 .build();
         try {
-            nm.notify((int) (it.id % 1000000) + 100, n);
+            nm.notify(100000 + (key % 1000000), n);
         } catch (SecurityException e) {
             /* 通知权限没开 */
         }
     }
 
-    /** 一次补到多条结束事件时合并成一条摘要通知，点开进列表。 */
-    private void notifySummary(List<DshApi.EventItem> items) {
-        String title = items.size() + " 个会话已结束";
+    /** 一次补到多条结束事件时合并成一条摘要通知，点开进列表并切到对应电脑。 */
+    private void notifySummary(Prefs.Computer c, List<DshApi.EventItem> items) {
+        String title = computerTag(c) + items.size() + " 个会话已结束";
         StringBuilder body = new StringBuilder();
         NotificationCompat.InboxStyle style = new NotificationCompat.InboxStyle();
         for (int i = 0; i < items.size() && i < 6; i++) {
@@ -300,7 +335,9 @@ public class MonitorService extends Service {
         if (items.size() > 6) style.setSummaryText("共 " + items.size() + " 个会话");
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(this, 9001, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        open.putExtra(MainActivity.EXTRA_SWITCH_COMPUTER, c.id);
+        int base = Math.abs(c.id.hashCode());
+        PendingIntent pi = PendingIntent.getActivity(this, 900100 + (base % 90000), open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification n = new NotificationCompat.Builder(this, CHANNEL_DONE)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle(title)
@@ -311,7 +348,7 @@ public class MonitorService extends Service {
                 .setContentIntent(pi)
                 .build();
         try {
-            nm.notify(9001, n);
+            nm.notify(900100 + (base % 90000), n);
         } catch (SecurityException e) {
             /* 通知权限没开 */
         }

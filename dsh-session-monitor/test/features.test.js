@@ -11,6 +11,7 @@ import { createSender } from '../src/send.js'
 import { readDshHistory } from '../src/history.js'
 import { sendDshAttachmentViaBridge } from '../src/send.js'
 import { ReceiptStore } from '../src/receipts.js'
+import { readDshBalance } from '../src/balance.js'
 
 function frame(obj) {
   return zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + '\n'))
@@ -340,6 +341,34 @@ test('服务重启后遗留 pending 回执会被标为失败，避免同请求�
     const again = reloaded.get({ deviceId: 'dev-1', source: 'dsh', sessionId: 'session-abc123', requestId: 'req-stale-12345678' })
     assert.equal(again.state, 'failed')
     assert.match(again.error, /重启|中断/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DeepSeek 余额：只读取 DSH 余额插件落盘读数；未安装时明确提示不可用', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-balance-'))
+  try {
+    const missing = readDshBalance({ dshHome: root, now: 1_000_000 })
+    assert.equal(missing.ok, true)
+    assert.equal(missing.available, false)
+    assert.match(missing.line, /余额/)
+    const dir = path.join(root, 'plugins', 'dsh-balance')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+      reading: { kind: 'ok', amount: '¥7.23', total: 7.23, atMs: 1_000_000 - 3 * 60_000, note: null },
+      samples: [],
+    }))
+    const ok = readDshBalance({ dshHome: root, now: 1_000_000 })
+    assert.equal(ok.available, true)
+    assert.equal(ok.amount, '¥7.23')
+    assert.equal(ok.total, 7.23)
+    assert.match(ok.line, /DeepSeek 余额 ¥7\.23/)
+    assert.match(ok.line, /3 分钟前/)
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ reading: { kind: 'no-key', amount: null, total: null, atMs: 1_000_000, note: 'no key' }, samples: [] }))
+    const noKey = readDshBalance({ dshHome: root, now: 1_000_000 })
+    assert.equal(noKey.available, false)
+    assert.match(noKey.line, /no key/)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
