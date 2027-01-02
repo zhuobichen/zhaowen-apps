@@ -62,6 +62,8 @@ test('DSH 桥新增模型目录与会话模型切换接口（Bearer 鉴权、参
   const ctx = {
     get: (name) => name === 'modelController' ? {
       catalog: async () => ({ groups: [{ id: 'ds', name: 'DeepSeek', models: [{ id: 'm1', name: 'M1', reasoning: { defaultEffort: 'high', efforts: [{ id: 'high', name: 'High' }] } }] }] }),
+    } : name === 'llm' ? {
+      resolveModelInfo: async (provider, model) => ({ provider, id: model, name: model, inputModalities: ['text', 'image'] }),
     } : undefined,
     sessionController: {
       prompt: async () => {},
@@ -79,6 +81,10 @@ test('DSH 桥新增模型目录与会话模型切换接口（Bearer 鉴权、参
     const modelBody = await models.json()
     assert.equal(modelBody.ok, true)
     assert.equal(modelBody.catalog.groups[0].models[0].id, 'm1')
+    const modelInfo = await fetch(`${base}/model-info?provider=ds&model=deepseek-flash`, { headers: { authorization: `Bearer ${token}` } })
+    const modelInfoBody = await modelInfo.json()
+    assert.equal(modelInfoBody.ok, true)
+    assert.deepEqual(modelInfoBody.info.inputModalities, ['text', 'image'])
     const bad = await fetch(`${base}/select-model`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'bad id', provider: 'ds', model: 'm1' }) })
     assert.equal(bad.status, 400)
     const pick = await fetch(`${base}/select-model`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: 'session-model1234', provider: 'ds', model: 'm1', reasoningEffort: 'high' }) })

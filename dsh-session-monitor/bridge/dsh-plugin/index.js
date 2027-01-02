@@ -256,6 +256,32 @@ export function createBridgeHandler(ctx, token) {
       }
       return
     }
+    // 只读诊断：查看某个 provider/model 在 DSH 眼里的能力声明（例如是否支持 image input），
+    // 用来排查「模型实际支持图片，但 DSH 预检说 MODEL_DOES_NOT_SUPPORT_IMAGES」这类配置缺失。
+    if (method === 'GET' && reqUrl.pathname === '/model-info') {
+      const provider = String(reqUrl.searchParams.get('provider') || '').trim()
+      const model = String(reqUrl.searchParams.get('model') || '').trim()
+      if (!provider || !model || provider.length > 200 || model.length > 300 || /[\x00-\x1f]/.test(provider + model)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_INFO_REQUEST', error: 'provider / model 参数不合法' })
+        return
+      }
+      const llm = typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm
+      if (!llm || typeof llm.resolveModelInfo !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'LLM_INFO_UNAVAILABLE', error: '当前 DSH 没有模型能力查询服务' })
+        return
+      }
+      try {
+        const info = await llm.resolveModelInfo(provider, model)
+        sendJson(res, 200, { ok: true, provider, model, info })
+      } catch (error) {
+        sendJson(res, 400, {
+          ok: false,
+          code: error && error.code ? error.code : 'MODEL_INFO_FAILED',
+          error: error && error.message ? error.message : String(error),
+        })
+      }
+      return
+    }
     if (method === 'POST' && req.url === '/select-model') {
       let input
       try {

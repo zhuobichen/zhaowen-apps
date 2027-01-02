@@ -87,6 +87,7 @@ dsh plugin --profile web add "<dsh-session-monitor目录>\bridge\dsh-plugin"
 
 - `/send-attachment`：接收原始字节流（query 带 `sessionId/requestId/kind/name/mediaType/text`），调用 DSH 自带的 `ctx.fileUploads.uploadStream`（文件）或 `uploadImageStream`（图片）拿到同会话的 staged `receiptId`，再用 `content: [文字?, { type: 'file', receiptId }]` 调用 `sessionController.prompt(mode: 'queue')`。图片会由 DSH 校验并归一化，作为 `image` 块入库；文件作为 `file` 块入库。需要 DSH 版本自带 `fileUploads` 服务；若未加载会返回 503 `UPLOAD_UNAVAILABLE`。
 - 附件上传仍受桥 Bearer 令牌保护；桥只绑定 `127.0.0.1`，不会对外暴露。
+- `GET /model-info?provider=...&model=...` 是只读诊断接口，返回 DSH `ctx.llm.resolveModelInfo()` 的能力声明（`inputModalities` 等）。**若模型实际支持图片、但 DSH 报 `MODEL_DOES_NOT_SUPPORT_IMAGES`**：先查该接口确认 `inputModalities` 是否包含 `image`；自定义 `openai-completions` 路由（如 `ds/deepseek-flash` 官方直连）默认按纯文本处理，需要在 profile patch 的模型条目加 `input: [ text, image ]` 后热加载/重启 DSH。内置 `deepseek-flash` 目录本身已声明支持图片；`deepseek-v4-pro` 默认不支持图片。
 
 **不再使用 headless 兜底**：外部 headless 进程会因 Web 会话写锁失败，早期版本却在 1.8 秒后误报 `accepted`。现在桥未安装/未运行时发送会明确失败（`BRIDGE_UNAVAILABLE` / `BRIDGE_UNREACHABLE`），不会假装已发送；请先安装并重启/热挂桥插件。
 
