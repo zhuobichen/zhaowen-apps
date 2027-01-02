@@ -88,6 +88,19 @@ export class ReceiptStore {
     }
   }
 
+  /** 服务重启后，上次进程里还停在 pending 的请求已无法确认结果，统一标为失败，避免永久占位。 */
+  failStalePending(error = '服务重启或中断，上次请求未完成') {
+    let changed = false
+    for (const receipt of this.items.values()) {
+      if (receipt.state !== 'pending') continue
+      receipt.state = 'failed'
+      receipt.error = error
+      receipt.updatedAt = this.now()
+      changed = true
+    }
+    if (changed) this._save()
+  }
+
   /** 历史里出现与该请求 rpcId 对应的用户消息 → 标为已写入会话 */
   reconcile(sessionId, rpcIdMap) {
     let changed = false

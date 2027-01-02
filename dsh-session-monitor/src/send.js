@@ -182,11 +182,16 @@ export async function sendDshAttachmentViaBridge({
   mediaType = '',
   contentLength,
   openStream,
+  bridgeFile,
 } = {}) {
   const files = []
-  if (env.DSH_MONITOR_BRIDGE_FILE) files.push(env.DSH_MONITOR_BRIDGE_FILE)
-  if (appDataDir) files.push(path.join(appDataDir, 'dsh-bridge.json'))
-  if (dshHome) files.push(path.join(dshHome, 'monitor-bridge.json'))
+  if (bridgeFile) {
+    files.push(bridgeFile)
+  } else {
+    if (env.DSH_MONITOR_BRIDGE_FILE) files.push(env.DSH_MONITOR_BRIDGE_FILE)
+    if (appDataDir) files.push(path.join(appDataDir, 'dsh-bridge.json'))
+    if (dshHome) files.push(path.join(dshHome, 'monitor-bridge.json'))
+  }
   let lastUnreachable = null
   for (const file of files) {
     const info = readJson(file)
@@ -200,9 +205,12 @@ export async function sendDshAttachmentViaBridge({
       ...(mediaType ? { mediaType } : {}),
     })
     let stream
+    let controller = null
     try {
       stream = openStream()
       const web = typeof stream?.pipe === 'function' ? Readable.toWeb(stream) : stream
+      controller = new AbortController()
+      const timeoutSignal = AbortSignal.timeout(180000)
       const res = await fetch(`http://127.0.0.1:${info.port}/send-attachment?${params.toString()}`, {
         method: 'POST',
         headers: {
@@ -212,7 +220,7 @@ export async function sendDshAttachmentViaBridge({
         },
         body: web,
         duplex: 'half',
-        signal: AbortSignal.timeout(180000),
+        signal: AbortSignal.any([controller.signal, timeoutSignal]),
       })
       let data = null
       try { data = await res.json() } catch { /* non-json */ }
@@ -226,11 +234,30 @@ export async function sendDshAttachmentViaBridge({
       return { ok: true, accepted: true, via: 'dsh-bridge', messageId: data.messageId || requestId || null, attachment: data.attachment || null }
     } catch (error) {
       try { stream?.destroy?.() } catch { /* ignore */ }
-      const code = error && error.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
+      const code = error && (error.name === 'TimeoutError' || error.name === 'AbortError') ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
       lastUnreachable = { ok: false, code, error: `DSH 桥不可用：${error && error.message ? error.message : String(error)}` }
       if (code === 'BRIDGE_TIMEOUT') return lastUnreachable
     } finally {
-      try { stream?.destroy?.() } catch { /* ignore */ }
+      // 桥可能在读取请求体前就失败（如会话不存在）；主动取消 fetch 的请求体上传，
+      // 否则底层 undici 仍可能占着 ReadStream 句柄，导致临时文件删不掉。
+      try { controller?.abort() } catch { /* ignore */ }
+      if (stream) {
+        // Windows 上文件句柄要等 ReadStream 的 close 事件才真正释放；等它关闭后
+        // 调用方才能立即删除临时文件，否则 rmSync 会因文件占用失败。
+        await new Promise((resolve) => {
+          if (stream.closed) return resolve()
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            resolve()
+          }
+          stream.once?.('close', finish)
+          try { stream.destroy?.() } catch { finish() }
+          const timer = setTimeout(finish, 1000)
+          if (typeof timer.unref === 'function') timer.unref()
+        })
+      }
     }
   }
   return lastUnreachable || { ok: false, code: 'BRIDGE_UNAVAILABLE', error: '未发现 DSH 本地桥插件' }

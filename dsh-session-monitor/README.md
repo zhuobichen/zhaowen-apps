@@ -63,7 +63,7 @@
   - 消息带 `msgId`（DSH 消息 `id` / Codex `payload.id`）与 `rpcId`（DSH `source.rpcId`）供手机端与待处理项、发送回执关联去重。
   - 超过 64MB 的 DSH 大日志从文件尾部读取最多 64MB 的帧（`truncated:true`），不再直接返回空历史。
 - `POST /api/mobile/send`：body `{ "source": "dsh|codex", "sessionId": "<id>", "text": "...", "clientRequestId": "<8~120 位>" }`，只接受非空纯文本（最多 16000 字），需要「可发送」权限。服务端先按 `设备+来源+会话+请求编号` 落回执再调用发送器：同编号同内容返回原状态（幂等），同编号不同内容返回 409 `REQUEST_CONFLICT`；响应含 `requestId/state/messageId`。`state` 为 `pending / queued / accepted / delivered / failed / unknown`；`unknown`（例如桥超时）表示结果未知，调用方不得自动重发。`GET /api/mobile/send-status?...&requestId=<id>` 可查询回执。Codex 发送前校验会话 cwd 目录仍存在（`SESSION_DIR_UNAVAILABLE`），DSH 凭完整会话索引确认会话。
-- `POST /api/mobile/send-attachment`：手机上传附件并发送到当前 DSH 会话（仅 DSH）。请求体是流式自定义帧：`DSM1`(4 字节) + 元数据长度(4 字节大端) + UTF-8 元数据 JSON + 原始文件字节；元数据含 `source/sessionId/kind("image"|"file")/name/mediaType/text/clientRequestId`。需要「可发送」权限。服务器先落临时文件并算 sha256，按「设备+来源+会话+请求编号」回执幂等；随后把原始字节流式转发给 DSH 桥的 `/send-attachment`。文件上限 100 MB，图片仅支持 PNG/JPEG/WebP/GIF（DSH 默认单图上限 50 MB）。返回 `requestId/state/kind/attachment` 等；`unknown` 语义同纯文字发送。
+- `POST /api/mobile/send-attachment`：手机上传附件并发送到当前 DSH 会话（仅 DSH）。请求体是流式自定义帧：`DSM1`(4 字节) + 元数据长度(4 字节大端) + UTF-8 元数据 JSON + 原始文件字节；元数据含 `source/sessionId/kind("image"|"file")/name/mediaType/text/clientRequestId`，必须带 `Content-Length`。需要「可发送」权限。服务器只读取帧头与元数据，**不落临时文件、不整文件入内存**，把剩余字节直接流式转发给 DSH 桥的 `/send-attachment`；回执按「设备+来源+会话+请求编号」幂等（内容指纹含文字、类型、名字与字节数）。文件上限 100 MB，图片仅支持 PNG/JPEG/WebP/GIF（DSH 默认单图上限 50 MB）。随附的文字说明约 1300 个汉字以内（更长请单独发文字消息）。返回 `requestId/state/kind/attachment` 等；`unknown` 语义同纯文字发送。
     - `GET /api/mobile/snapshot` 仅返回展示必需字段（不含本机路径 `cwd`、令牌、工具参数），并带 `scan: { ok, lastSuccessAt, error }`；`GET /api/mobile/events?since=<游标>` 返回结束事件流（不传 `since` 或传 `baseline` 只取基线 `latestId`），用于断线补通知与去重。
     - `GET /api/mobile/file?source=dsh&sessionId=<id>&attachmentId=sha256:...` 或 `&path=<本地文件绝对路径>`：文件传输通道。只允许该会话对话中引用过的附件/本地链接，未引用返回 400 `FILE_NOT_REFERENCED`；需要「可阅读」权限。
     - `GET /api/mobile/file-info?source=dsh|codex&sessionId=<id>&attachmentId=...` 或 `&path=...`：下载前预检。通过白名单时返回 `{ok:true, allowed:true, name, bytes, kind, check}`；未通过返回 HTTP 200 的 `{ok:true, allowed:false, code, error}`，客户端据此明确提示「不允许下载」，不会发起下载请求；需要「可阅读」权限。
@@ -118,7 +118,7 @@ Codex 使用官方 CLI：后台运行 `codex exec resume --all <session-id> -`�
 | `completions.json` | 结束事件游标流（供手机断线补通知） |
 | `endpoint.json` | 当前实例端口与一次性 token（退出时删除；用于避免重复起第二个实例） |
 | `browser-profile/` | Edge/Chrome 独立 profile |
-| `tmp/` | 子进程（通知、文件夹选择框）与附件上传临时帧文件的临时目录 |
+| `tmp/` | 子进程（通知、文件夹选择框）的临时目录 |
 
 ## 目录结构
 
@@ -137,7 +137,7 @@ src/
   launcher.js       启动器：起服务 + 用 Edge/Chrome --app 开窗（已有实例则直接开窗）
   renderer/         index.html / style.css / app.js（无框架，暖纸配色 + 深色自适应）
 assets/             应用图标（scripts/make-icons.py 生成）
-test/                monitor.test.js / history.test.js / send.test.js / security.test.js / features.test.js（配对权限、回执幂等、事件游标、附件上传与文件白名单），共 27 条单测
+test/                monitor.test.js / history.test.js / send.test.js / security.test.js / features.test.js（配对权限、回执幂等、事件游标、附件上传与文件白名单），共 28 条单测
 bridge/dsh-plugin/  DSH 本地发送桥（127.0.0.1 + Bearer，发送/模型/附件）
 启动.vbs / 启动.cmd   双击启动入口
 ```

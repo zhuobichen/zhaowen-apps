@@ -1005,6 +1005,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
         if (slash >= 0) name = name.substring(slash + 1);
         name = name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+        name = name.replaceAll("[. ]+$", "");
         if (name.isEmpty()) name = fallback;
         if (name.length() > 110) {
             int dot = name.lastIndexOf('.');

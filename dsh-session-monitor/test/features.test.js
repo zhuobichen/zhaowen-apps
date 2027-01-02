@@ -10,6 +10,7 @@ import { createBridgeHandler } from '../bridge/dsh-plugin/index.js'
 import { createSender } from '../src/send.js'
 import { readDshHistory } from '../src/history.js'
 import { sendDshAttachmentViaBridge } from '../src/send.js'
+import { ReceiptStore } from '../src/receipts.js'
 
 function frame(obj) {
   return zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + '\n'))
@@ -241,6 +242,23 @@ test('sendDshAttachmentViaBridge：原始字节流 + 查询元数据，桥接受
     assert.equal(captured.auth, 'Bearer bridge-secret-1234567890')
   } finally {
     server.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('服务重启后遗留 pending 回执会被标为失败，避免同请求编号永久卡住', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-receipt-'))
+  try {
+    const file = path.join(root, 'receipts.json')
+    const store = new ReceiptStore({ file })
+    const receipt = store.create({ deviceId: 'dev-1', source: 'dsh', sessionId: 'session-abc123', requestId: 'req-stale-12345678', text: 'hi' })
+    assert.equal(receipt.state, 'pending')
+    store.failStalePending()
+    const reloaded = new ReceiptStore({ file })
+    const again = reloaded.get({ deviceId: 'dev-1', source: 'dsh', sessionId: 'session-abc123', requestId: 'req-stale-12345678' })
+    assert.equal(again.state, 'failed')
+    assert.match(again.error, /重启|中断/)
+  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

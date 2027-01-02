@@ -13,6 +13,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { Readable } from 'node:stream'
 import { Worker } from 'node:worker_threads'
 import { codexHome } from './codex.js'
 import { createSender, validateSendRequest, callDshBridge, sendDshAttachmentViaBridge } from './send.js'
@@ -134,6 +135,7 @@ function initServices() {
   const dir = appDataDir()
   devicesStore = new DeviceStore({ file: path.join(dir, 'devices.json') })
   receiptsStore = new ReceiptStore({ file: path.join(dir, 'receipts.json') })
+  receiptsStore.failStalePending()
   feedStore = new CompletionFeed({ file: path.join(dir, 'completions.json') })
 }
 
@@ -449,67 +451,78 @@ function readJsonBody(req) {
 
 /**
  * 手机上传附件使用自定义流式帧：`DSM1`(4) + 元数据长度(4, BE) + 元数据 JSON + 原始文件字节。
- * 这样长文字说明不必塞进 URL/Header，也不会把大文件读进内存。字节先落到临时文件，
- * 同时计算 sha256，供回执幂等与校验使用；之后直接流式转给 DSH 桥。
+ * 这里只读取帧头与元数据，剩下的字节由 `framedFileChunks` 直接转成流交给 DSH 桥——
+ * 不落临时文件、不把大文件读进内存，也不把长文字说明塞进 URL/Header。
  */
-async function readFramedUpload(req, tmpDir) {
-  let filePath = ''
-  let handle = null
-  try {
-    fs.mkdirSync(tmpDir, { recursive: true })
-    filePath = path.join(tmpDir, `upload-${process.pid}-${crypto.randomUUID()}.bin`)
-    handle = await fs.promises.open(filePath, 'w')
-    const hash = crypto.createHash('sha256')
-    let pending = Buffer.alloc(0)
-    let metaLen = -1
-    let meta = null
-    let bytes = 0
-    for await (const chunk of req) {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk
-      if (metaLen < 0) {
-        if (pending.length < 8) continue
-        if (pending.subarray(0, 4).toString('ascii') !== 'DSM1') {
-          throw Object.assign(new Error('附件上传格式不正确'), { code: 'BAD_UPLOAD_FRAME' })
-        }
-        metaLen = pending.readUInt32BE(4)
-        if (metaLen < 2 || metaLen > MAX_ATTACHMENT_META) {
-          throw Object.assign(new Error('附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
-        }
-        pending = pending.subarray(8)
-      }
-      if (!meta) {
-        if (pending.length < metaLen) continue
-        const raw = pending.subarray(0, metaLen).toString('utf8')
-        pending = pending.subarray(metaLen)
-        try {
-          meta = JSON.parse(raw)
-        } catch {
-          throw Object.assign(new Error('附件元数据不是合法 JSON'), { code: 'BAD_UPLOAD_META' })
-        }
-        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
-          throw Object.assign(new Error('附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
-        }
-      }
-      if (pending.length) {
-        bytes += pending.length
-        if (bytes > MAX_ATTACHMENT_BYTES) {
-          throw Object.assign(new Error(`附件过大（上限 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB）`), { code: 'UPLOAD_TOO_LARGE' })
-        }
-        hash.update(pending)
-        await handle.write(pending)
-        pending = Buffer.alloc(0)
-      }
+async function readUploadPrefix(req) {
+  const iterator = req[Symbol.asyncIterator]()
+  let buffer = Buffer.alloc(0)
+  const pull = async () => {
+    const { value, done } = await iterator.next()
+    if (done) return false
+    if (value && value.length) buffer = buffer.length ? Buffer.concat([buffer, value]) : value
+    return true
+  }
+  const need = async (n) => {
+    while (buffer.length < n) {
+      if (!(await pull())) throw Object.assign(new Error('附件上传不完整'), { code: 'UPLOAD_INCOMPLETE' })
     }
-    if (!meta) throw Object.assign(new Error('附件上传不完整'), { code: 'UPLOAD_INCOMPLETE' })
-    if (bytes === 0) throw Object.assign(new Error('附件内容为空'), { code: 'EMPTY_ATTACHMENT' })
-    await handle.close()
-    handle = null
-    return { ok: true, meta, filePath, bytes, sha256: hash.digest('hex') }
+    const out = buffer.subarray(0, n)
+    buffer = buffer.subarray(n)
+    return out
+  }
+  try {
+    const header = await need(8)
+    if (header.subarray(0, 4).toString('ascii') !== 'DSM1') {
+      throw Object.assign(new Error('附件上传格式不正确'), { code: 'BAD_UPLOAD_FRAME' })
+    }
+    const metaLen = header.readUInt32BE(4)
+    if (metaLen < 2 || metaLen > MAX_ATTACHMENT_META) {
+      throw Object.assign(new Error('附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
+    }
+    const metaBuf = await need(metaLen)
+    let meta
+    try {
+      meta = JSON.parse(metaBuf.toString('utf8'))
+    } catch {
+      throw Object.assign(new Error('附件元数据不是合法 JSON'), { code: 'BAD_UPLOAD_META' })
+    }
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      throw Object.assign(new Error('附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
+    }
+    return { ok: true, meta, prefixLength: 8 + metaLen, iterator, leftover: buffer }
   } catch (error) {
-    try { if (handle) await handle.close() } catch { /* ignore */ }
-    try { if (filePath) fs.rmSync(filePath, { force: true }) } catch { /* ignore */ }
     return { ok: false, code: error && error.code ? error.code : 'UPLOAD_FAILED', error: error && error.message ? error.message : String(error) }
   }
+}
+
+async function* framedFileChunks(iterator, initial, expectedLength) {
+  let total = 0
+  const take = (chunk) => {
+    if (!chunk || !chunk.length) return null
+    total += chunk.length
+    if (total > expectedLength || total > MAX_ATTACHMENT_BYTES) {
+      throw Object.assign(new Error('附件字节数超过声明长度'), { code: 'UPLOAD_TOO_LARGE' })
+    }
+    return chunk
+  }
+  if (initial && initial.length) {
+    const first = take(initial)
+    if (first) yield first
+  }
+  while (true) {
+    const { value, done } = await iterator.next()
+    if (done) break
+    const chunk = take(value)
+    if (chunk) yield chunk
+  }
+  if (total !== expectedLength) {
+    throw Object.assign(new Error('附件上传中断，接收字节数与声明不一致'), { code: 'UPLOAD_INCOMPLETE' })
+  }
+}
+
+function drainRequest(req) {
+  try { req.resume() } catch { /* ignore */ }
 }
 
 function networkUrls(port) {
@@ -954,21 +967,27 @@ export function createHttpServer(token, version = '0.0.0') {
     if (method === 'POST' && url.pathname === '/api/mobile/send-attachment') {
       if (!perms.send) {
         fail(403, 'FORBIDDEN', '该设备没有发送权限（请在电脑端把设备权限改为「可发送」）')
-        req.resume()
+        drainRequest(req)
         return
       }
-      const declared = Number(req.headers['content-length'] || 0)
-      if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + MAX_ATTACHMENT_META + 16) {
-        req.resume()
+      const totalLength = Number(req.headers['content-length'])
+      if (!Number.isFinite(totalLength) || totalLength <= 0) {
+        fail(400, 'LENGTH_REQUIRED', '附件上传需要 Content-Length')
+        drainRequest(req)
+        return
+      }
+      if (totalLength > MAX_ATTACHMENT_BYTES + MAX_ATTACHMENT_META + 16) {
+        drainRequest(req)
         fail(413, 'UPLOAD_TOO_LARGE', `附件过大（上限 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB）`)
         return
       }
-      const tmpDir = path.join(appDataDir(), 'tmp', 'uploads')
-      const framed = await readFramedUpload(req, tmpDir)
+      const framed = await readUploadPrefix(req)
       if (!framed.ok) {
+        drainRequest(req)
         fail(framed.code === 'UPLOAD_TOO_LARGE' ? 413 : 400, framed.code, framed.error)
         return
       }
+      let receipt = null
       try {
         const meta = framed.meta
         const source = meta.source === 'codex' ? 'codex' : (meta.source === 'dsh' ? 'dsh' : '')
@@ -982,22 +1001,44 @@ export function createHttpServer(token, version = '0.0.0') {
         name = name.slice(0, 180)
         if (source !== 'dsh') {
           fail(400, 'UNSUPPORTED_SOURCE', '目前只支持向 DSH 会话上传附件；Codex 会话暂不支持')
+          drainRequest(req)
           return
         }
         if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId)) {
           fail(400, 'INVALID_SESSION_ID', '会话 ID 格式不正确')
+          drainRequest(req)
           return
         }
         if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,120}$/.test(requestId)) {
           fail(400, 'INVALID_REQUEST_ID', '缺少或非法的客户端请求编号 clientRequestId')
+          drainRequest(req)
           return
         }
         if (text.length > 16000 || text.includes('\u0000')) {
           fail(400, 'INVALID_TEXT', '文字说明过长或包含非法字符')
+          drainRequest(req)
+          return
+        }
+        // 说明文字通过桥的 URL 查询参数传递；为避开 Node 默认 16KB 请求行上限，留出安全余量。
+        if (text && encodeURIComponent(text).length > 12000) {
+          fail(400, 'CAPTION_TOO_LONG', '附件消息的文字说明太长（约 1300 个汉字以内），请把长文单独作为一条文字消息发送')
+          drainRequest(req)
           return
         }
         if (kind === 'image' && !IMAGE_MEDIA_TYPES.has(mediaType)) {
           fail(400, 'UNSUPPORTED_IMAGE_TYPE', '只支持 PNG / JPEG / WebP / GIF 图片；其他格式请按文件上传')
+          drainRequest(req)
+          return
+        }
+        const fileLength = totalLength - framed.prefixLength
+        if (fileLength <= 0) {
+          fail(400, 'EMPTY_ATTACHMENT', '附件内容为空')
+          drainRequest(req)
+          return
+        }
+        if (fileLength > MAX_ATTACHMENT_BYTES) {
+          fail(413, 'UPLOAD_TOO_LARGE', `附件过大（上限 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB）`)
+          drainRequest(req)
           return
         }
         const identity = { deviceId: deviceId || 'local', source, sessionId, requestId }
@@ -1006,16 +1047,18 @@ export function createHttpServer(token, version = '0.0.0') {
           kind,
           name,
           mediaType: kind === 'image' ? mediaType : '',
-          sha256: framed.sha256,
+          bytes: fileLength,
         }))
         const existing = receiptsStore ? receiptsStore.get(identity) : null
         if (existing) {
           if (existing.textHash !== fingerprint) {
             fail(409, 'REQUEST_CONFLICT', '同一个请求编号对应了不同内容')
+            drainRequest(req)
             return
           }
           if (existing.state === 'pending') {
             fail(409, 'REQUEST_IN_PROGRESS', '同一个请求正在处理中，请稍候重试')
+            drainRequest(req)
             return
           }
           sendJson(res, 200, {
@@ -1023,22 +1066,30 @@ export function createHttpServer(token, version = '0.0.0') {
             accepted: existing.state === 'queued' || existing.state === 'accepted' || existing.state === 'delivered',
             ...receiptsStore.public(existing),
           })
+          drainRequest(req)
           return
         }
-        const receipt = receiptsStore ? receiptsStore.create({ ...identity, text, textHash: fingerprint }) : null
+        receipt = receiptsStore ? receiptsStore.create({ ...identity, text, textHash: fingerprint }) : null
+        let streamOpened = false
+        const openStream = () => {
+          if (streamOpened) throw Object.assign(new Error('上传流不可重复使用'), { code: 'STREAM_REUSED' })
+          streamOpened = true
+          return Readable.from(framedFileChunks(framed.iterator, framed.leftover, fileLength))
+        }
         let result
         try {
           result = await sendDshAttachmentViaBridge({
             appDataDir: appDataDir(),
             dshHome: currentDshHome(),
+            bridgeFile: path.join(currentDshHome(), 'monitor-bridge.json'),
             sessionId,
             text,
             requestId,
             kind,
             name,
             mediaType,
-            contentLength: framed.bytes,
-            openStream: () => fs.createReadStream(framed.filePath),
+            contentLength: fileLength,
+            openStream,
           })
         } catch (error) {
           result = { ok: false, code: 'SEND_FAILED', error: error && error.message ? error.message : String(error) }
@@ -1051,7 +1102,7 @@ export function createHttpServer(token, version = '0.0.0') {
             receiptsStore.update(receipt, { state, error: result.error || '上传发送失败' })
           }
         }
-        const status = result.ok ? 200 : result.code === 'BRIDGE_UNAVAILABLE' ? 400 : 400
+        const status = result.ok ? 200 : 400
         sendJson(res, status, {
           ok: Boolean(result.ok),
           accepted: Boolean(result.accepted),
@@ -1064,15 +1115,16 @@ export function createHttpServer(token, version = '0.0.0') {
           code: result.code || '',
           error: result.error || '',
         })
-      } finally {
-        const tmpPath = framed.filePath
-        try {
-          fs.rmSync(tmpPath, { force: true })
-        } catch {
-          // Windows 上文件句柄可能晚几百毫秒才释放，稍后重试清理，避免留下大附件。
-          const timer = setTimeout(() => { try { fs.rmSync(tmpPath, { force: true }) } catch { /* ignore */ } }, 1500)
-          if (typeof timer.unref === 'function') timer.unref()
+        // 如果桥在读取请求体之前就失败了，把剩余请求体排空，避免连接悬挂。
+        if (!result.ok) drainRequest(req)
+      } catch (error) {
+        if (receipt) {
+          receiptsStore.update(receipt, { state: 'failed', error: error && error.message ? error.message : String(error) })
         }
+        if (!res.writableEnded) {
+          sendJson(res, 500, { ok: false, code: 'UPLOAD_FAILED', error: error && error.message ? error.message : String(error) })
+        }
+        drainRequest(req)
       }
       return
     }
