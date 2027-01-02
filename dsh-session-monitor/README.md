@@ -5,9 +5,14 @@
 
 ## 做什么
 
-- **运行中**：列出当前所有还没结束的 DSH 顶层会话和 Codex 会话，显示来源、标题、工作区、已运行时长、最后活动时间；长时间没有新事件会标注「较久无新动静」（不会误报完成）。
-- **最近完成**：列出最近 12 小时内结束的 DSH / Codex 会话，显示完成原因（完成 / 已中止 / 被中断 / 出错）、用时、距离现在多久。
-- **手机端**：点开任一运行中或最近完成会话，可以看到只含“用户与助手文字”的历史，顶部「加载更早消息」可一路翻到会话开头；底部输入框可发送消息给这个会话。
+- **运行中**：汇总 DSH 与 Codex 当前正在运行的会话，显示来源（DSH / Codex）、标题、工作区、已运行时长、最后活动时间；长时间没有新事件会标注「较久无新动静」（不会误报完成）。
+- **全部会话**：列出 DSH WebUI 侧栏可见的**所有未归档会话**（`workspace.json` 的工作区与顺序、`archivedSessionIds` 归档过滤、投影缓存标题），以及 Codex 的 rollout 会话；非运行中的会话显示「最近完成 / 空闲」与最后活动时间。
+- **子代理归属**：DSH 子代理会话（`parentSession`）不作为单独会话列出，挂到父会话下显示「含 N 个子代理（M 个运行中）」；子代理结束不单独通知。Codex 同样排除子代理上报。
+- **实时进展**：会话详情顶部进展条每 2 秒刷新：当前是「正在调用工具 X…」「正在生成回复（第 N 步）」「工具 X 已返回」还是「已完成/空闲」，并显示已运行时长、步数、工具调用次数、最后活动时间与工具参数摘要。
+- **格式化对话**：手机上用户与助手文字按 Markdown 渲染（标题、粗体/斜体、行内代码、代码块、列表、引用、链接、表格等宽块），不再是一大段纯文本。
+- **实时回显**：发送后立即出现「我 · 发送中…」气泡；被电脑端收件箱接收后显示「待处理/已发送」，与 WebUI 的排队消息（`rows.inbox`）合并，落到 `user/message` 后自动去重。每 2 秒刷新最新一页。
+- **最近完成**：最近 12 小时内结束的 DSH / Codex 会话显示完成原因（完成 / 已中止 / 被中断 / 出错）、用时、距离现在多久。
+- **手机端发送**：底部输入框可发送消息给这个会话（DSH 发送桥 / headless 兜底 / Codex resume）。
 - **与 WebUI 对齐**：会话标题优先取 WebUI 的投影缓存（`storages/session_projcache/sessions/<id>.json`），工作区名称取 `storages/workspace.json` 中的工作区 `title`（不是 cwd 目录名）；归档会话不进入列表。
 - **桌面通知**：会话结束的瞬间弹一条系统通知，标题会写明「会话完成 · <会话标题>」，正文是工作区与用时。
 - **读写范围**　状态观察只读取会话数据。手机端可通过发送接口向选定会话提交文本，部署前请核对手机端访问权限。
@@ -41,7 +46,11 @@
 
 手机端不再只能看状态：
 
-- `GET /api/mobile/history?source=dsh|codex&sessionId=<id>&limit=60&before=<seq>`：只返回 N 条**用户/助手文字**；传 `before` 时返回该 seq 之前的一页（更早的消息），响应含 `hasMore` 与 `oldestSeq`。DSH 侧只接受 `user/message`（`source.kind` 为 `user` 或旧格式无 source）与 `assistant/message` 中 `type=text` 的块，并跳过非 `append` 表面替换；技能/时间/审批等注入上下文、工具调用与工具结果、推理块、图片/文件块都在电脑端过滤。Codex 侧同理，跳过工具调用与输出、reasoning、developer/system 消息。
+- `GET /api/mobile/history?source=dsh|codex&sessionId=<id>&limit=60&before=<seq>`：只返回 N 条**用户/助手文字**；传 `before` 时返回该 seq 之前的一页（更早的消息），响应含 `hasMore` 与 `oldestSeq`。DSH 侧只接受 `user/message`（`source.kind` 为 `user` 或旧格式无 source）与 `assistant/message` 中 `type=text` 的块，并跳过非 `append` 表面替换；技能/时间/审批等注入上下文、工具调用与工具结果、推理块、图片/文件块都在电脑端过滤。Codex 侧同理，跳过工具调用与输出、reasoning、developer/system 消息。响应还带：
+  - `progress`：实时进展（`running / activity / label / detail / step / steps / toolCalls / runningSince / pendingTool / lastTool / lastAssistant / lastEventAt / quietMs / elapsedAt`），由最近 600 条事件（Codex 为最近记录）计算；不返回工具输出正文。
+  - `pending`：DSH 投影缓存 `rows.inbox`（next-turn / next-step）中 user 来源的排队消息（带 `msgId`、`pending:true`），发送后尚未落到 `user/message` 时也能看到。
+  - 消息带 `msgId`（DSH 消息 `id` / Codex `payload.id`）供手机端与待处理项去重。
+  - 超过 64MB 的 DSH 大日志从文件尾部读取最多 64MB 的帧（`truncated:true`），不再直接返回空历史。
 - `POST /api/mobile/send`：body `{ "source": "dsh|codex", "sessionId": "<id>", "text": "..." }`，只接受非空纯文本（最多 16000 字）。返回 `{ok, accepted}` 只代表“会话接受了消息”，不代表模型已经回答；失败不自动重试。
 - 每页 60 条，手机端顶部「加载更早消息」用 `before` 游标继续向前翻页，不丢早期对话；单条文本截断到 20000 字。Codex 历史只读最近 64MB，DSH 历史按需从后往前解析，避免为了看最后一屏解压整份大日志。
 - 对同一会话有发送中的请求时返回 `SESSION_BUSY`，避免手机重复点击造成重复投递。

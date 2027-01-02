@@ -184,7 +184,7 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:letterSpacing="0.08"
-                            android:text="最近完成"
+                            android:text="全部会话"
                             android:textColor="@color/ink2"
                             android:textSize="12sp"
                             android:textStyle="bold" />

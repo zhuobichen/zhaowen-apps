@@ -379,7 +379,7 @@ export function createHttpServer(token, version = '0.0.0') {
     if (method === 'GET' && url.pathname === '/api/mobile/snapshot') {
       const snap = lastSnapshot
       const compact = snap === null
-        ? { ok: true, loading: true, serverTime: Date.now(), running: [], completed: [] }
+        ? { ok: true, loading: true, serverTime: Date.now(), running: [], completed: [], sessions: [], subagents: [] }
         : {
             ok: true,
             loading: false,
@@ -395,6 +395,8 @@ export function createHttpServer(token, version = '0.0.0') {
               runningSince: item.runningSince,
               lastActivityAt: item.lastActivityAt,
               quietMs: item.quietMs,
+              childrenCount: item.childrenCount || 0,
+              runningChildren: item.runningChildren || 0,
             })),
             completed: (snap.completed || []).slice(0, 60).map((item) => ({
               source: item.source || 'dsh',
@@ -405,6 +407,37 @@ export function createHttpServer(token, version = '0.0.0') {
               durationMs: item.durationMs,
               reason: item.reason,
               turn: item.turn,
+              lastActivityAt: item.lastActivityAt,
+              childrenCount: item.childrenCount || 0,
+              runningChildren: item.runningChildren || 0,
+            })),
+            // 全部未归档会话（WebUI 侧栏可见 + Codex rollout），含运行中/已完成/空闲
+            sessions: (snap.all || []).map((item) => ({
+              source: item.source || 'dsh',
+              sessionId: item.sessionId,
+              title: item.title,
+              workspace: item.workspace,
+              status: item.status || 'idle',
+              runningSince: item.runningSince || 0,
+              lastActivityAt: item.lastActivityAt || 0,
+              quietMs: item.quietMs || 0,
+              endedAt: item.endedAt || 0,
+              durationMs: item.durationMs ?? null,
+              reason: item.reason || '',
+              childrenCount: item.childrenCount || 0,
+              runningChildren: item.runningChildren || 0,
+            })),
+            // 子代理会话：挂在父会话下，不是单独会话
+            subagents: (snap.subagents || []).slice(0, 200).map((item) => ({
+              source: item.source || 'dsh',
+              sessionId: item.sessionId,
+              parentId: item.parentId || '',
+              title: item.title || '子代理会话',
+              workspace: item.workspace || '',
+              running: Boolean(item.running),
+              runningSince: item.runningSince || 0,
+              lastActivityAt: item.lastActivityAt || 0,
+              quietMs: item.quietMs || 0,
             })),
           }
       sendJson(res, 200, compact)

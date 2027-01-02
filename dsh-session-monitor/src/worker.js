@@ -16,16 +16,21 @@ function tick() {
       .sort((a, b) => (a.runningSince || 0) - (b.runningSince || 0))
     const completed = [...dsh.snapshot.completed, ...codex.snapshot.completed]
       .sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0))
+    const all = [...(dsh.snapshot.all || []), ...(codex.snapshot.all || [])]
+      .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
+    const subagents = [...(dsh.snapshot.subagents || []), ...(codex.snapshot.subagents || [])]
     const snapshot = {
       ...dsh.snapshot,
       updatedAt: dsh.snapshot.updatedAt,
       codexRoot: codex.snapshot.codexRoot,
       sources: {
-        dsh: { running: dsh.snapshot.running.length, completed: dsh.snapshot.completed.length },
-        codex: { running: codex.snapshot.running.length, completed: codex.snapshot.completed.length },
+        dsh: { running: dsh.snapshot.running.length, completed: dsh.snapshot.completed.length, total: (dsh.snapshot.all || []).length },
+        codex: { running: codex.snapshot.running.length, completed: codex.snapshot.completed.length, total: (codex.snapshot.all || []).length },
       },
       running,
       completed,
+      all,
+      subagents,
     }
     const completions = [...dsh.completions, ...codex.completions]
     parentPort.postMessage({ type: 'scan', snapshot, completions })

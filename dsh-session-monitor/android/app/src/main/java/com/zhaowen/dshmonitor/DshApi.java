@@ -29,6 +29,11 @@ public class DshApi {
         public long endedAt;
         public boolean hasDuration;
         public long durationMs;
+        public String status = "idle";
+        public int childrenCount = 0;
+        public int runningChildren = 0;
+        public boolean running = false;
+        public String parentId = "";
     }
 
     public static class Snapshot {
@@ -37,6 +42,8 @@ public class DshApi {
         public String server = "";
         public final List<Item> running = new ArrayList<>();
         public final List<Item> completed = new ArrayList<>();
+        public final List<Item> sessions = new ArrayList<>();
+        public final List<Item> subagents = new ArrayList<>();
     }
 
     public static class Result {
@@ -51,6 +58,33 @@ public class DshApi {
         public long at;
         public long seq;
         public String id = "";
+        public String msgId = "";
+        public boolean pending = false;
+    }
+
+    public static class Progress {
+        public boolean ok = false;
+        public boolean running = false;
+        public String activity = "idle";
+        public String label = "";
+        public String detail = "";
+        public int step = 0;
+        public int steps = 0;
+        public int toolCalls = 0;
+        public long runningSince = 0;
+        public long turnStartedAt = 0;
+        public String lastEndReason = "";
+        public String pendingToolName = "";
+        public String pendingToolArgs = "";
+        public long pendingToolStartedAt = 0;
+        public String lastToolName = "";
+        public long lastToolDurationMs = 0;
+        public long lastAssistantAt = 0;
+        public String lastAssistantPreview = "";
+        public long lastEventAt = 0;
+        public long lastUserAt = 0;
+        public long quietMs = 0;
+        public long elapsedMs = 0;
     }
 
     public static class HistoryResult {
@@ -62,6 +96,8 @@ public class DshApi {
         public boolean hasMore;
         public long oldestSeq;
         public final List<HistoryMessage> messages = new ArrayList<>();
+        public final List<HistoryMessage> pending = new ArrayList<>();
+        public Progress progress = null;
     }
 
     public static class SendResult {
@@ -124,6 +160,9 @@ public class DshApi {
                 it.runningSince = o.optLong("runningSince", 0);
                 it.lastActivityAt = o.optLong("lastActivityAt", 0);
                 it.quietMs = o.optLong("quietMs", 0);
+                it.status = "running";
+                it.childrenCount = o.optInt("childrenCount", 0);
+                it.runningChildren = o.optInt("runningChildren", 0);
                 snap.running.add(it);
             }
         }
@@ -131,13 +170,8 @@ public class DshApi {
         if (done != null) {
             for (int i = 0; i < done.length(); i++) {
                 JSONObject o = done.getJSONObject(i);
-                Item it = new Item();
-                it.source = o.optString("source", "dsh");
-                it.sessionId = o.optString("sessionId", "");
-                it.title = o.optString("title", "未命名会话");
-                it.workspace = o.optString("workspace", "");
+                Item it = parseSessionItem(o);
                 it.reason = o.optString("reason", "unknown");
-                it.endedAt = o.optLong("endedAt", 0);
                 if (o.has("durationMs") && !o.isNull("durationMs")) {
                     it.hasDuration = true;
                     it.durationMs = o.optLong("durationMs", 0);
@@ -145,7 +179,84 @@ public class DshApi {
                 snap.completed.add(it);
             }
         }
+        JSONArray all = obj.optJSONArray("sessions");
+        if (all != null) {
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject o = all.getJSONObject(i);
+                Item it = parseSessionItem(o);
+                it.status = o.optString("status", "idle");
+                it.endedAt = o.optLong("endedAt", 0);
+                it.reason = o.optString("reason", "");
+                if (o.has("durationMs") && !o.isNull("durationMs")) {
+                    it.hasDuration = true;
+                    it.durationMs = o.optLong("durationMs", 0);
+                }
+                snap.sessions.add(it);
+            }
+        }
+        JSONArray children = obj.optJSONArray("subagents");
+        if (children != null) {
+            for (int i = 0; i < children.length(); i++) {
+                JSONObject o = children.getJSONObject(i);
+                Item it = parseSessionItem(o);
+                it.parentId = o.optString("parentId", "");
+                it.running = o.optBoolean("running", false);
+                it.status = it.running ? "running" : "idle";
+                snap.subagents.add(it);
+            }
+        }
         return snap;
+    }
+
+    private static Item parseSessionItem(JSONObject o) {
+        Item it = new Item();
+        it.source = o.optString("source", "dsh");
+        it.sessionId = o.optString("sessionId", "");
+        it.title = o.optString("title", "未命名会话");
+        it.workspace = o.optString("workspace", "");
+        it.runningSince = o.optLong("runningSince", 0);
+        it.lastActivityAt = o.optLong("lastActivityAt", 0);
+        it.quietMs = o.optLong("quietMs", 0);
+        it.childrenCount = o.optInt("childrenCount", 0);
+        it.runningChildren = o.optInt("runningChildren", 0);
+        return it;
+    }
+
+    public static Progress parseProgress(JSONObject o) {
+        if (o == null) return null;
+        Progress p = new Progress();
+        p.ok = true;
+        p.running = o.optBoolean("running", false);
+        p.activity = o.optString("activity", "idle");
+        p.label = o.optString("label", "");
+        p.detail = o.optString("detail", "");
+        p.step = o.optInt("step", 0);
+        p.steps = o.optInt("steps", 0);
+        p.toolCalls = o.optInt("toolCalls", 0);
+        p.runningSince = o.optLong("runningSince", 0);
+        p.turnStartedAt = o.optLong("turnStartedAt", 0);
+        p.lastEndReason = o.optString("lastEndReason", "");
+        JSONObject pt = o.optJSONObject("pendingTool");
+        if (pt != null) {
+            p.pendingToolName = pt.optString("name", "");
+            p.pendingToolArgs = pt.optString("argsPreview", "");
+            p.pendingToolStartedAt = pt.optLong("startedAt", 0);
+        }
+        JSONObject lt = o.optJSONObject("lastTool");
+        if (lt != null) {
+            p.lastToolName = lt.optString("name", "");
+            p.lastToolDurationMs = lt.optLong("durationMs", 0);
+        }
+        JSONObject la = o.optJSONObject("lastAssistant");
+        if (la != null) {
+            p.lastAssistantAt = la.optLong("at", 0);
+            p.lastAssistantPreview = la.optString("textPreview", "");
+        }
+        p.lastEventAt = o.optLong("lastEventAt", 0);
+        p.lastUserAt = o.optLong("lastUserAt", 0);
+        p.quietMs = o.optLong("quietMs", 0);
+        p.elapsedMs = o.optLong("elapsedMs", 0);
+        return p;
     }
 
     public static HistoryResult fetchHistory(List<String> servers, String token, String source, String sessionId, int limit) {
@@ -188,15 +299,22 @@ public class DshApi {
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject o = arr.getJSONObject(i);
-                        HistoryMessage m = new HistoryMessage();
-                        m.role = o.optString("role", "");
-                        m.text = o.optString("text", "");
-                        m.at = o.optLong("at", 0);
-                        m.seq = o.optLong("seq", 0);
-                        m.id = o.optString("id", "");
+                        HistoryMessage m = parseHistoryMessage(o);
+                        m.pending = false;
                         if (!m.text.isEmpty() && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
                     }
                 }
+                JSONArray pendingArr = obj.optJSONArray("pending");
+                if (pendingArr != null) {
+                    for (int i = 0; i < pendingArr.length(); i++) {
+                        JSONObject o = pendingArr.getJSONObject(i);
+                        HistoryMessage m = parseHistoryMessage(o);
+                        m.pending = true;
+                        if (!m.text.isEmpty() && "user".equals(m.role)) result.pending.add(m);
+                    }
+                }
+                JSONObject progressObj = obj.optJSONObject("progress");
+                if (progressObj != null) result.progress = parseProgress(progressObj);
                 return result;
             } catch (Exception e) {
                 String msg = e.getMessage();
@@ -207,6 +325,18 @@ public class DshApi {
         }
         result.error = lastError;
         return result;
+    }
+
+    private static HistoryMessage parseHistoryMessage(JSONObject o) {
+        HistoryMessage m = new HistoryMessage();
+        m.role = o.optString("role", "");
+        m.text = o.optString("text", "");
+        m.at = o.optLong("at", 0);
+        m.seq = o.optLong("seq", 0);
+        m.id = o.optString("id", "");
+        m.msgId = o.optString("msgId", "");
+        m.pending = o.optBoolean("pending", false);
+        return m;
     }
 
     public static SendResult send(List<String> servers, String token, String source, String sessionId, String text) {

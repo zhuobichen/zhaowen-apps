@@ -15,7 +15,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { DshMetadata, dshHomeFromSessionsRoot } from './dsh-meta.js'
+import { DshMetadata, dshHomeFromSessionsRoot, bareSessionId, withSessionPrefix } from './dsh-meta.js'
 
 export const LOG_FILE_NAME = 'session.v4.jsonl.zstd'
 const DEFAULT_RECENT_WINDOW_MS = 48 * 3600 * 1000 // 发现新文件时，只看最近 48h 内修改过的会话
@@ -148,7 +148,7 @@ export function createViewerState() {
   return {
     offset: 0, mtimeMs: 0, dev: 0, ino: 0,
     events: [], partial: '', badLine: false,
-    sessionId: '', cwd: '', depth: 0, seeded: false, title: '',
+    sessionId: '', cwd: '', depth: 0, parentId: '', seeded: false, title: '',
     lastSeq: -1, lastEventTime: 0, turnStarts: new Map(), lastTurnStart: null, lastTurnEnd: null,
     baselineReady: false, readFailures: 0, invalidFormat: false, badLine: false,
     newEnds: [], maxEndSeq: -Infinity,
@@ -180,6 +180,7 @@ export class SessionScanner {
     this.maxFileBytes = maxFileBytes
     this.metadata = new DshMetadata({ dshHome })
     this.tracked = new Map() // file path -> record
+    this._statById = new Map() // bare session id -> file mtimeMs (for sessions too old to track)
   }
 
   _newRecord(file) {
@@ -198,6 +199,7 @@ export class SessionScanner {
         if (typeof ev.cwd === 'string' && ev.cwd !== '') rec.cwd = ev.cwd
         if (Number.isInteger(ev.delegationDepth) && ev.delegationDepth >= 0) rec.depth = ev.delegationDepth
         else if (ev.origin === 'subagent' || ev.parentSession) rec.depth = 1
+        if (typeof ev.parentSession === 'string' && ev.parentSession !== '') rec.parentId = withSessionPrefix(ev.parentSession)
         if (ev.isSeeded === true) rec.seeded = true
         return
       }
@@ -511,14 +513,16 @@ export class SessionScanner {
     const files = listSessionFiles(this.sessionsRoot)
     const seenFiles = new Set()
     const completions = []
+    this._statById = new Map()
 
-    for (const { file } of files) {
+    for (const { file, dirName } of files) {
       let st
       try {
         st = fs.statSync(file)
       } catch {
         continue
       }
+      if (dirName) this._statById.set(bareSessionId(dirName), st.mtimeMs)
       if (st.size > this.maxFileBytes) continue
       seenFiles.add(file)
       let rec = this.tracked.get(file)
@@ -549,45 +553,110 @@ export class SessionScanner {
   }
 
   snapshot(now = this.now()) {
-    const running = []
-    const completed = []
+    const recByBare = new Map()
     for (const rec of this.tracked.values()) {
-      if (!rec.baselineReady) continue
-      if (rec.depth !== 0) continue
-      if (this.metadata.isArchived(rec.sessionId)) continue
+      if (!rec.baselineReady || !rec.sessionId) continue
+      recByBare.set(bareSessionId(rec.sessionId), rec)
+    }
+
+    // 子代理会话：挂到父会话下面，不单独当会话
+    const subagents = []
+    const childAgg = new Map()
+    for (const rec of this.tracked.values()) {
+      if (!rec.baselineReady || rec.depth <= 0) continue
+      const isRunning = this._isRunning(rec)
       const lastActivityAt = rec.lastEventTime || rec.mtimeMs
-      const base = {
+      const parentId = rec.parentId || ''
+      const parentKey = bareSessionId(parentId)
+      subagents.push({
         source: 'dsh',
         sessionId: rec.sessionId,
-        title: this.metadata.titleOf(rec.sessionId, rec.title || '') || '未命名会话',
-        workspace: this.metadata.workspaceOf(rec.sessionId, rec.cwd),
+        parentId: parentId || null,
+        title: this.metadata.titleOf(rec.sessionId, rec.title || '') || rec.title || '子代理会话',
+        workspace: this.metadata.workspaceOf(parentId || rec.sessionId, rec.cwd),
         cwd: rec.cwd,
+        running: isRunning,
+        runningSince: isRunning ? rec.lastTurnStart.time || lastActivityAt : null,
         lastActivityAt,
-      }
-      if (this._isRunning(rec)) {
-        running.push({
-          ...base,
-          runningSince: rec.lastTurnStart.time || lastActivityAt,
-          runningSeq: rec.lastTurnStart.seq,
-          quietMs: Math.max(0, now - (lastActivityAt || now)),
-        })
-      } else if (rec.lastTurnEnd && now - rec.lastTurnEnd.time <= this.completedWindowMs) {
-        completed.push({
-          ...base,
-          endedAt: rec.lastTurnEnd.time,
-          durationMs: rec.lastTurnEnd.durationMs,
-          reason: rec.lastTurnEnd.reason,
-          turn: rec.lastTurnEnd.turn,
-        })
+        quietMs: isRunning ? Math.max(0, now - (lastActivityAt || now)) : 0,
+      })
+      if (parentKey) {
+        const agg = childAgg.get(parentKey) || { count: 0, running: 0 }
+        agg.count += 1
+        if (isRunning) agg.running += 1
+        childAgg.set(parentKey, agg)
       }
     }
-    running.sort((a, b) => a.runningSince - b.runningSince)
-    completed.sort((a, b) => b.endedAt - a.endedAt)
+
+    const all = []
+    const seen = new Set()
+
+    const pushSession = (id, listedWorkspace) => {
+      const fullId = withSessionPrefix(id)
+      const bare = bareSessionId(id)
+      if (!bare || seen.has(bare)) return
+      seen.add(bare)
+      const rec = recByBare.get(bare)
+      if (rec && this.metadata.isArchived(rec.sessionId)) return
+      if (!rec && this.metadata.isArchived(fullId)) return
+      const lastActivityAt = rec ? (rec.lastEventTime || rec.mtimeMs) : (this._statById.get(bare) || 0)
+      const isRunning = Boolean(rec && this._isRunning(rec))
+      const ended = rec && rec.lastTurnEnd ? rec.lastTurnEnd : null
+      const recentEnd = Boolean(ended && ended.time && now - ended.time <= this.completedWindowMs)
+      const status = isRunning ? 'running' : recentEnd ? 'completed' : 'idle'
+      const item = {
+        source: 'dsh',
+        sessionId: rec ? rec.sessionId : fullId,
+        title: this.metadata.titleOf(fullId, rec ? rec.title || '' : '') || '未命名会话',
+        workspace: this.metadata.workspaceOf(fullId, rec ? rec.cwd : '') || listedWorkspace || '',
+        cwd: rec ? rec.cwd : '',
+        status,
+        lastActivityAt,
+      }
+      if (isRunning) {
+        item.runningSince = rec.lastTurnStart.time || lastActivityAt
+        item.quietMs = Math.max(0, now - (lastActivityAt || now))
+      }
+      if (ended) {
+        item.endedAt = ended.time
+        item.durationMs = ended.durationMs
+        item.reason = ended.reason
+        item.turn = ended.turn
+      }
+      const agg = childAgg.get(bare)
+      if (agg) {
+        item.childrenCount = agg.count
+        item.runningChildren = agg.running
+      }
+      all.push(item)
+    }
+
+    // 1) WebUI 侧栏里所有未归档会话（workspace.json 的顺序）
+    for (const listed of this.metadata.listWorkspaceSessions()) pushSession(listed.sessionId, listed.workspace)
+    // 2) 已追踪但还没写进 workspace 的顶层会话（例如刚创建正在跑）
+    for (const rec of this.tracked.values()) {
+      if (!rec.baselineReady || rec.depth !== 0 || !rec.sessionId) continue
+      if (!this.metadata.isArchived(rec.sessionId)) pushSession(rec.sessionId, '')
+    }
+
+    all.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
+
+    const running = all
+      .filter((item) => item.status === 'running')
+      .map((item) => ({ ...item, runningSeq: undefined }))
+      .sort((a, b) => a.runningSince - b.runningSince)
+    const completed = all
+      .filter((item) => item.status === 'completed')
+      .sort((a, b) => b.endedAt - a.endedAt)
+    subagents.sort((a, b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || b.lastActivityAt - a.lastActivityAt)
+
     return {
       updatedAt: now,
       sessionsRoot: this.sessionsRoot,
       running,
       completed,
+      all,
+      subagents,
     }
   }
 }

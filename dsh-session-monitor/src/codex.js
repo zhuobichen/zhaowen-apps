@@ -97,6 +97,7 @@ export function codexDialogFromRecord(record) {
     text,
     at: isoToMs(record.timestamp),
     lineId: payload.id || null,
+    msgId: payload.id || null,
   }
 }
 
@@ -355,33 +356,50 @@ export class CodexScanner {
   snapshot(now = this.now()) {
     const running = []
     const completed = []
+    const all = []
     for (const rec of this.tracked.values()) {
       if (!rec.sessionId) continue
+      const lastActivityAt = rec.lastActivityAt || rec.mtimeMs
+      const isRunning = this._isRunning(rec)
+      const ended = rec.lastTurnEnd || null
+      const recentEnd = Boolean(ended && !isRunning && now - ended.at <= this.completedWindowMs)
       const base = {
         source: 'codex',
         sessionId: rec.sessionId,
         title: rec.title || '未命名会话',
         workspace: basenameOf(rec.cwd),
         cwd: rec.cwd,
-        lastActivityAt: rec.lastActivityAt || rec.mtimeMs,
+        lastActivityAt,
       }
-      if (this._isRunning(rec)) {
+      const allItem = { ...base, status: isRunning ? 'running' : recentEnd ? 'completed' : 'idle' }
+      if (isRunning) {
+        allItem.runningSince = rec.lastTurnStart.at || rec.lastActivityAt
+        allItem.quietMs = Math.max(0, now - (rec.lastActivityAt || now))
         running.push({
           ...base,
           runningSince: rec.lastTurnStart.at || rec.lastActivityAt,
           runningSeq: null,
           quietMs: Math.max(0, now - (rec.lastActivityAt || now)),
         })
-      } else if (rec.lastTurnEnd && now - rec.lastTurnEnd.at <= this.completedWindowMs) {
-        completed.push({
-          ...base,
-          endedAt: rec.lastTurnEnd.at,
-          durationMs: rec.lastTurnEnd.durationMs,
-          reason: rec.lastTurnEnd.reason,
-          turn: rec.lastTurnEnd.turnId || null,
-        })
       }
+      if (ended) {
+        allItem.endedAt = ended.at
+        allItem.durationMs = ended.durationMs
+        allItem.reason = ended.reason
+        allItem.turn = ended.turnId || null
+        if (recentEnd) {
+          completed.push({
+            ...base,
+            endedAt: ended.at,
+            durationMs: ended.durationMs,
+            reason: ended.reason,
+            turn: ended.turnId || null,
+          })
+        }
+      }
+      all.push(allItem)
     }
+    all.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
     running.sort((a, b) => a.runningSince - b.runningSince)
     completed.sort((a, b) => b.endedAt - a.endedAt)
     return {
@@ -389,8 +407,122 @@ export class CodexScanner {
       codexRoot: this.rootDir,
       running,
       completed,
+      all,
+      subagents: [],
     }
   }
+}
+
+function codexKindLabel(reason) {
+  if (reason === 'completed') return '已完成'
+  if (reason === 'error') return '出错'
+  if (reason === 'aborted' || reason === 'interrupted') return '已中断'
+  return '已结束'
+}
+
+/** 从 rollout 记录（时间升序）汇总「对面正在做什么」。 */
+export function codexProgressFromRecords(records, now = Date.now()) {
+  const progress = {
+    running: false,
+    pendingTool: null,
+    lastTool: null,
+    lastAssistant: null,
+    lastEventAt: 0,
+    lastEventType: '',
+    lastUserAt: 0,
+    turnStartedAt: 0,
+    lastEndReason: '',
+    activity: 'idle',
+    label: '',
+    detail: '',
+  }
+  let running = false
+  let lastEndReason = ''
+  const pending = new Map()
+  for (const record of records || []) {
+    if (!record || typeof record !== 'object') continue
+    const ts = isoToMs(record.timestamp)
+    const type = record.type
+    const payload = record.payload && typeof record.payload === 'object' ? record.payload : {}
+    if (ts && ts >= progress.lastEventAt) {
+      progress.lastEventAt = ts
+      progress.lastEventType = type + (payload.type ? `/${payload.type}` : '')
+    }
+    if (type === 'event_msg') {
+      const ptype = payload.type
+      if (ptype === 'task_started') {
+        running = true
+        progress.turnStartedAt = ts || progress.lastEventAt
+        pending.clear()
+        progress.lastTool = null
+        progress.lastAssistant = null
+      } else if (ptype === 'task_complete' || ptype === 'turn_aborted' || ptype === 'error') {
+        running = false
+        lastEndReason = REASON_MAP[ptype] || (ptype === 'turn_aborted' ? 'aborted' : 'error')
+      } else if (ptype === 'user_message') {
+        if (ts) progress.lastUserAt = ts
+      } else if (ptype === 'agent_message') {
+        const text = typeof payload.message === 'string' ? payload.message : ''
+        if (text) progress.lastAssistant = { at: ts || 0, textPreview: text.slice(0, 600), hasText: true, hasToolCalls: false }
+      }
+    } else if (type === 'response_item') {
+      const ptype = payload.type
+      if (ptype === 'function_call' || ptype === 'custom_tool_call') {
+        const callId = payload.call_id || payload.callId || `call-${pending.size}`
+        const name = payload.name || '工具'
+        const args = ptype === 'custom_tool_call' ? payload.input : payload.arguments
+        pending.set(callId, {
+          name,
+          startedAt: ts || progress.lastEventAt,
+          argsPreview: String(args || '').replace(/\s+/g, ' ').slice(0, 160),
+        })
+      } else if (ptype === 'function_call_output' || ptype === 'custom_tool_call_output') {
+        const callId = payload.call_id || payload.callId || ''
+        const call = pending.get(callId)
+        if (call) {
+          pending.delete(callId)
+          const finishedAt = ts || progress.lastEventAt
+          progress.lastTool = {
+            name: call.name,
+            startedAt: call.startedAt,
+            finishedAt,
+            durationMs: Math.max(0, finishedAt - call.startedAt),
+          }
+        }
+      } else if (ptype === 'message' && payload.role === 'assistant') {
+        const text = codexTextFromBlocks(payload.content)
+        if (text) progress.lastAssistant = { at: ts || 0, textPreview: text.slice(0, 600), hasText: true, hasToolCalls: false }
+      } else if (ptype === 'message' && payload.role === 'user') {
+        const text = codexTextFromBlocks(payload.content)
+        if (text && !isInjectedUserText(text) && ts) progress.lastUserAt = ts
+      }
+    }
+  }
+  progress.running = running
+  progress.lastEndReason = lastEndReason
+  progress.quietMs = Math.max(0, now - (progress.lastEventAt || now))
+  if (running) {
+    const pendingTool = pending.size ? [...pending.values()][pending.size - 1] : null
+    if (pendingTool) {
+      progress.activity = 'tool'
+      progress.pendingTool = pendingTool
+      progress.label = `正在调用工具 ${pendingTool.name}…`
+      progress.detail = pendingTool.argsPreview
+    } else if (progress.lastTool) {
+      progress.activity = 'thinking'
+      progress.label = `工具 ${progress.lastTool.name} 已返回，整理下一步…`
+    } else {
+      progress.activity = 'generating'
+      progress.label = '正在生成回复…'
+    }
+  } else if (lastEndReason) {
+    progress.activity = 'idle'
+    progress.label = codexKindLabel(lastEndReason)
+  } else {
+    progress.activity = 'idle'
+    progress.label = '空闲'
+  }
+  return progress
 }
 
 /** Read only user/assistant dialog text from a Codex rollout file (no tool/reasoning records). */

@@ -177,8 +177,42 @@ public class MonitorService extends Service {
                 else o.put("durationMs", JSONObject.NULL);
                 done.put(o);
             }
+            JSONArray sessions = new JSONArray();
+            for (DshApi.Item it : snap.sessions) {
+                JSONObject o = new JSONObject();
+                o.put("source", it.source);
+                o.put("sessionId", it.sessionId);
+                o.put("title", it.title);
+                o.put("workspace", it.workspace);
+                o.put("status", it.status);
+                o.put("runningSince", it.runningSince);
+                o.put("lastActivityAt", it.lastActivityAt);
+                o.put("quietMs", it.quietMs);
+                o.put("endedAt", it.endedAt);
+                o.put("reason", it.reason == null ? "" : it.reason);
+                o.put("durationMs", it.hasDuration ? it.durationMs : JSONObject.NULL);
+                o.put("childrenCount", it.childrenCount);
+                o.put("runningChildren", it.runningChildren);
+                sessions.put(o);
+            }
+            JSONArray subs = new JSONArray();
+            for (DshApi.Item it : snap.subagents) {
+                JSONObject o = new JSONObject();
+                o.put("source", it.source);
+                o.put("sessionId", it.sessionId);
+                o.put("parentId", it.parentId);
+                o.put("title", it.title);
+                o.put("workspace", it.workspace);
+                o.put("running", it.running);
+                o.put("runningSince", it.runningSince);
+                o.put("lastActivityAt", it.lastActivityAt);
+                o.put("quietMs", it.quietMs);
+                subs.put(o);
+            }
             root.put("running", run);
             root.put("completed", done);
+            root.put("sessions", sessions);
+            root.put("subagents", subs);
             return root.toString();
         } catch (Exception e) {
             return "";

@@ -32,6 +32,7 @@ import org.json.JSONObject;
 
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 public class MainActivity extends AppCompatActivity {
@@ -173,29 +174,53 @@ public class MainActivity extends AppCompatActivity {
 
         try {
             JSONObject root = new JSONObject(snapshot);
-            JSONArray run = root.optJSONArray("running");
-            JSONArray done = root.optJSONArray("completed");
-            int rc = run == null ? 0 : run.length();
-            int dc = done == null ? 0 : done.length();
+            JSONArray allArr = root.optJSONArray("sessions");
+            List<JSONObject> all = new ArrayList<>();
+            if (allArr != null) {
+                for (int i = 0; i < allArr.length(); i++) all.add(allArr.getJSONObject(i));
+            }
+            if (all.isEmpty()) {
+                // 兼容旧版电脑端：没有 sessions 时用 running + completed 拼
+                JSONArray run = root.optJSONArray("running");
+                JSONArray done = root.optJSONArray("completed");
+                if (run != null) {
+                    for (int i = 0; i < run.length(); i++) {
+                        JSONObject o = run.getJSONObject(i);
+                        o.put("status", "running");
+                        all.add(o);
+                    }
+                }
+                if (done != null) {
+                    for (int i = 0; i < done.length(); i++) {
+                        JSONObject o = done.getJSONObject(i);
+                        o.put("status", "completed");
+                        all.add(o);
+                    }
+                }
+            }
+            List<JSONObject> runningItems = new ArrayList<>();
+            List<JSONObject> otherItems = new ArrayList<>();
+            for (JSONObject o : all) {
+                if ("running".equals(o.optString("status", "idle"))) runningItems.add(o);
+                else otherItems.add(o);
+            }
+            Collections.sort(runningItems, (a, b) -> Long.compare(a.optLong("runningSince", 0), b.optLong("runningSince", 0)));
+            Collections.sort(otherItems, (a, b) -> Long.compare(b.optLong("lastActivityAt", 0), a.optLong("lastActivityAt", 0)));
+            int rc = runningItems.size();
+            int dc = otherItems.size();
             countRunning.setText(String.valueOf(rc));
             countDone.setText(String.valueOf(dc));
 
             if (rc == 0) {
                 listRunning.addView(emptyText("没有正在运行的会话。"));
             } else {
-                for (int i = 0; i < rc; i++) {
-                    JSONObject o = run.getJSONObject(i);
-                    addRunningRow(o);
-                }
+                for (JSONObject o : runningItems) addRunningRow(o);
             }
             if (dc == 0) {
-                listDone.addView(emptyText("暂无最近完成的会话。"));
+                listDone.addView(emptyText("暂无其它会话。"));
             } else {
-                int limit = Math.min(dc, 40);
-                for (int i = 0; i < limit; i++) {
-                    JSONObject o = done.getJSONObject(i);
-                    addCompletedRow(o);
-                }
+                int limit = Math.min(dc, 150);
+                for (int i = 0; i < limit; i++) addSessionRow(otherItems.get(i));
             }
         } catch (Exception e) {
             listRunning.addView(emptyText("数据解析失败，等待下一次同步…"));
@@ -237,22 +262,19 @@ public class MainActivity extends AppCompatActivity {
         final String workspace = o.optString("workspace", "");
         long since = o.optLong("runningSince", 0);
         long lastActivity = o.optLong("lastActivityAt", 0);
+        final int children = o.optInt("childrenCount", 0);
+        final int runningChildren = o.optInt("runningChildren", 0);
         Runnable ticker = () -> {
             long now = System.currentTimeMillis();
             side.setText(DshApi.formatClock(now - since));
             StringBuilder sb = new StringBuilder();
-            if ("codex".equals(source)) sb.append("Codex");
-            if (!workspace.isEmpty()) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append(workspace);
-            }
-            if (lastActivity > 0) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append("最后活动 ").append(DshApi.formatRelative(lastActivity, now));
-            }
-            if (lastActivity > 0 && now - lastActivity > 5 * 60 * 1000L) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append("较久无新动静");
+            sb.append(DshApi.sourceLabel(source));
+            if (!workspace.isEmpty()) sb.append(" · ").append(workspace);
+            if (lastActivity > 0) sb.append(" · 最后活动 ").append(DshApi.formatRelative(lastActivity, now));
+            if (lastActivity > 0 && now - lastActivity > 5 * 60 * 1000L) sb.append(" · 较久无新动静");
+            if (children > 0) {
+                sb.append(" · 含 ").append(children).append(" 个子代理");
+                if (runningChildren > 0) sb.append("（").append(runningChildren).append(" 个运行中）");
             }
             meta.setText(sb.toString());
         };
@@ -262,24 +284,28 @@ public class MainActivity extends AppCompatActivity {
         listRunning.addView(row);
     }
 
-    private void addCompletedRow(JSONObject o) {
+    /** 全部未归档会话里的非运行中项：最近完成 / 空闲 */
+    private void addSessionRow(JSONObject o) {
         View row = LayoutInflater.from(this).inflate(R.layout.item_session, listDone, false);
         TextView glyph = row.findViewById(R.id.glyph);
         TextView title = row.findViewById(R.id.title);
         TextView meta = row.findViewById(R.id.meta);
         TextView side = row.findViewById(R.id.side);
-        String reason = o.optString("reason", "unknown");
-        if ("completed".equals(reason)) {
-            glyph.setText("✓");
-            glyph.setTextColor(getColor(R.color.ok));
-        } else if ("error".equals(reason)) {
-            glyph.setText("✕");
-            glyph.setTextColor(getColor(R.color.bad));
-        } else if ("aborted".equals(reason) || "interrupted".equals(reason)) {
-            glyph.setText("!");
-            glyph.setTextColor(getColor(R.color.warn));
+        String status = o.optString("status", "idle");
+        String reason = o.optString("reason", "");
+        if ("completed".equals(status)) {
+            if ("error".equals(reason)) {
+                glyph.setText("✕");
+                glyph.setTextColor(getColor(R.color.bad));
+            } else if ("aborted".equals(reason) || "interrupted".equals(reason)) {
+                glyph.setText("!");
+                glyph.setTextColor(getColor(R.color.warn));
+            } else {
+                glyph.setText("✓");
+                glyph.setTextColor(getColor(R.color.ok));
+            }
         } else {
-            glyph.setText("•");
+            glyph.setText("·");
             glyph.setTextColor(getColor(R.color.ink3));
         }
         String source = o.optString("source", "dsh");
@@ -289,18 +315,30 @@ public class MainActivity extends AppCompatActivity {
         side.setText("");
 
         final String workspace = o.optString("workspace", "");
+        final String finalStatus = status;
         long endedAt = o.optLong("endedAt", 0);
+        long lastActivity = o.optLong("lastActivityAt", 0);
         boolean hasDuration = o.has("durationMs") && !o.isNull("durationMs");
         long duration = o.optLong("durationMs", 0);
         String kindLabel = DshApi.kindLabel(reason);
+        final int children = o.optInt("childrenCount", 0);
+        final int runningChildren = o.optInt("runningChildren", 0);
         Runnable ticker = () -> {
             long now = System.currentTimeMillis();
             StringBuilder sb = new StringBuilder();
-            if ("codex".equals(source)) sb.append("Codex").append(" · ");
-            if (!workspace.isEmpty()) sb.append(workspace).append(" · ");
-            sb.append(DshApi.formatRelative(endedAt, now)).append("完成");
-            if (hasDuration) sb.append(" · 用时 ").append(DshApi.formatDuration(duration));
-            if (!"completed".equals(reason)) sb.append(" · ").append(kindLabel);
+            sb.append(DshApi.sourceLabel(source));
+            if (!workspace.isEmpty()) sb.append(" · ").append(workspace);
+            if ("completed".equals(finalStatus) && endedAt > 0) {
+                sb.append(" · ").append(DshApi.formatRelative(endedAt, now)).append("完成");
+                if (hasDuration) sb.append(" · 用时 ").append(DshApi.formatDuration(duration));
+                if (!"completed".equals(reason) && !reason.isEmpty()) sb.append(" · ").append(kindLabel);
+            } else if (lastActivity > 0) {
+                sb.append(" · 最后活动 ").append(DshApi.formatRelative(lastActivity, now));
+            }
+            if (children > 0) {
+                sb.append(" · 含 ").append(children).append(" 个子代理");
+                if (runningChildren > 0) sb.append("（").append(runningChildren).append(" 个运行中）");
+            }
             meta.setText(sb.toString());
         };
         ticker.run();
