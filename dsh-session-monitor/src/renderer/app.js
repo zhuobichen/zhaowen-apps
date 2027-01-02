@@ -40,6 +40,12 @@ const api = {
   },
   sendStatus: (source, sessionId, requestId) =>
     jsonFetch(`/api/mobile/send-status?source=${encodeURIComponent(source)}&sessionId=${encodeURIComponent(sessionId)}&requestId=${encodeURIComponent(requestId)}`),
+  fileInfo: (source, sessionId, ref) => {
+    const params = new URLSearchParams({ source, sessionId })
+    if (ref && ref.attachmentId) params.set('attachmentId', ref.attachmentId)
+    else if (ref && ref.path) params.set('path', ref.path)
+    return jsonFetch(`/api/mobile/file-info?${params.toString()}`)
+  },
   fetchModels: (source, sessionId) =>
     jsonFetch(`/api/mobile/models?source=${encodeURIComponent(source)}&sessionId=${encodeURIComponent(sessionId)}`),
   selectModel: (source, sessionId, provider, model, reasoningEffort) =>
@@ -105,6 +111,7 @@ const groupLimitDefault = 50
 let detailHistoryTimer = null
 let detailTickTimer = null
 let detailSignature = ''
+let desktopDownload = null
 let settingsOpen = false
 const seenCompletions = new Set()
 let completionBaselineReady = false
@@ -732,6 +739,8 @@ function stableKey(m) {
 
 function openDetail(item) {
   if (settingsOpen) setSettingsOpen(false)
+  cancelDesktopDownload()
+  $('detail-download').hidden = true
   lastOpenedRowKey = `${item.source || 'dsh'}|${item.sessionId}`
   detail = {
     source: item.source || 'dsh',
@@ -777,6 +786,8 @@ function openDetail(item) {
 }
 
 function closeDetail() {
+  cancelDesktopDownload()
+  $('detail-download').hidden = true
   clearInterval(detailHistoryTimer)
   clearInterval(detailTickTimer)
   detailHistoryTimer = null
@@ -1162,7 +1173,7 @@ function renderDetail(mode, beforeMetrics) {
   const messages = mergedDetailMessages()
   const moreOlder = !detail.reachedStart && detail.messages.size > 0
   let sig = `${moreOlder}|${detail.loadingOlder}|${detail.truncated}|${detail.source}|${detail.sessionId}|${detail.banner}|`
-  for (const m of messages) sig += `${m.id || m.seq}|${m.role}|${m.pending ? 'P' : 'D'}|${m.echoState || ''}|${m.echoError || ''}|${JSON.stringify(m.files || [])}|${m.text}\n`
+  for (const m of messages) sig += `${m.id || m.seq}|${m.role}|${m.pending ? 'P' : 'D'}|${m.echoState || ''}|${m.echoError || ''}|${JSON.stringify(m.files || [])}|${JSON.stringify(m.images || [])}|${m.text}\n`
   if (sig === detailSignature) {
     if (mode === 'bottom') scroll.scrollTop = scroll.scrollHeight
     else if (mode === 'preserve') scroll.scrollTop = metricsBefore.top + (scroll.scrollHeight - metricsBefore.height)
@@ -1222,19 +1233,144 @@ function formatFileSize(bytes) {
   return `${(v / 1024).toFixed(2)} GB`
 }
 
-function downloadDetailFile(ref) {
+function formatDownloadSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec) || 0
+  if (n < 1024) return `${n.toFixed(0)} B/s`
+  const kb = n / 1024
+  if (kb < 1024) return `${kb.toFixed(1)} KB/s`
+  return `${(kb / 1024).toFixed(2)} MB/s`
+}
+
+function showDesktopDownload(text, cancellable) {
+  const box = $('detail-download')
+  if (!box) return
+  box.hidden = false
+  $('detail-download-label').textContent = text
+  $('detail-download-cancel').hidden = !cancellable
+}
+
+function cancelDesktopDownload() {
+  if (desktopDownload && desktopDownload.controller) {
+    try { desktopDownload.controller.abort() } catch { /* ignore */ }
+  }
+  desktopDownload = null
+  const box = $('detail-download')
+  if (box) box.hidden = true
+}
+
+async function downloadDetailFile(ref) {
   if (!detail) return
-  const params = new URLSearchParams({ source: detail.source, sessionId: detail.sessionId })
+  if (desktopDownload) {
+    window.alert('当前有下载任务进行中，请等待完成或先取消')
+    return
+  }
+  const source = detail.source
+  const sessionId = detail.sessionId
+  const params = new URLSearchParams({ source, sessionId })
   if (ref && ref.attachmentId) params.set('attachmentId', ref.attachmentId)
   else if (ref && ref.path) params.set('path', ref.path)
   else return
-  const a = document.createElement('a')
-  a.href = `/api/mobile/file?${params.toString()}`
-  a.download = (ref && ref.name) || 'download'
-  a.style.display = 'none'
-  document.body.appendChild(a)
-  a.click()
-  setTimeout(() => a.remove(), 1000)
+  showDesktopDownload('正在校验文件大小与下载许可…', false)
+  let info
+  try {
+    info = await api.fileInfo(source, sessionId, ref)
+  } catch (error) {
+    $('detail-download').hidden = true
+    window.alert(`无法校验下载：${error && error.message ? error.message : error}`)
+    return
+  }
+  if (!info || !info.ok) {
+    $('detail-download').hidden = true
+    window.alert(`无法校验下载：${(info && info.error) || '电脑端没有返回校验结果'}`)
+    return
+  }
+  if (!info.allowed) {
+    $('detail-download').hidden = true
+    const reason = info.error || '该文件不在本会话对话中'
+    window.alert(`不允许下载\n\n文件：${info.name || (ref && ref.name) || '未知'}\n状态：未通过本会话白名单校验\n原因：${reason}${info.code ? `\n校验码：${info.code}` : ''}\n\n只有本会话对话中真实引用过的附件或文件才允许下载。`)
+    return
+  }
+  const name = info.name || (ref && ref.name) || 'download'
+  const total = Math.max(0, Number(info.bytes) || 0)
+  const check = info.check || '已通过本会话白名单校验'
+  const confirmed = window.confirm(`确认下载\n\n文件名：${name}\n大小：${formatFileSize(total)}\n下载前校验：允许下载（${check}）${info.kind === 'image' ? '\n类型：图片' : ''}\n\n点击「确定」开始下载。`)
+  if (!confirmed) {
+    $('detail-download').hidden = true
+    return
+  }
+  const controller = new AbortController()
+  const state = { controller, name }
+  desktopDownload = state
+  showDesktopDownload(`已开始下载：${name}`, true)
+  const startedAt = performance.now()
+  let lastAt = startedAt
+  let lastBytes = 0
+  let speed = 0
+  let received = 0
+  try {
+    const res = await fetch(`/api/mobile/file?${params.toString()}`, { signal: controller.signal })
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`
+      try {
+        const body = await res.json()
+        if (body && body.error) message = body.error
+      } catch { /* ignore */ }
+      throw new Error(message)
+    }
+    const totalBytes = Number(res.headers.get('content-length')) || total
+    const reader = res.body.getReader()
+    const chunks = []
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || !value.length) continue
+      chunks.push(value)
+      received += value.length
+      const now = performance.now()
+      const dt = now - lastAt
+      if (dt >= 200) {
+        const delta = received - lastBytes
+        if (delta > 0) {
+          const inst = delta * 1000 / dt
+          speed = speed <= 0 ? inst : (speed * 0.55 + inst * 0.45)
+        }
+        lastAt = now
+        lastBytes = received
+        const pct = totalBytes > 0 ? Math.min(100, Math.round(received * 100 / totalBytes)) : -1
+        showDesktopDownload(`下载中${pct >= 0 ? ` ${pct}%` : ''} · ${formatFileSize(received)}${totalBytes > 0 ? ` / ${formatFileSize(totalBytes)}` : ''} · ${speed > 0 ? formatDownloadSpeed(speed) : '速度计算中…'}`, true)
+      }
+    }
+    const blob = new Blob(chunks, { type: res.headers.get('content-type') || 'application/octet-stream' })
+    const objectUrl = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = objectUrl
+    a.download = name
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    setTimeout(() => {
+      a.remove()
+      URL.revokeObjectURL(objectUrl)
+    }, 5000)
+    const elapsed = Math.max(1, performance.now() - startedAt)
+    const avg = received > 0 ? received * 1000 / elapsed : 0
+    showDesktopDownload(`下载完成：${name} · ${formatFileSize(received)} · 用时 ${(elapsed / 1000).toFixed(1)} 秒${avg > 0 ? ` · 平均 ${formatDownloadSpeed(avg)}` : ''}`, false)
+    setTimeout(() => {
+      if (!desktopDownload) $('detail-download').hidden = true
+    }, 7000)
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      showDesktopDownload(`已取消下载：${name}`, false)
+      setTimeout(() => {
+        if (!desktopDownload) $('detail-download').hidden = true
+      }, 3000)
+    } else {
+      $('detail-download').hidden = true
+      window.alert(`下载失败：${error && error.message ? error.message : error}`)
+    }
+  } finally {
+    if (desktopDownload === state) desktopDownload = null
+  }
 }
 
 function buildMessageNode(m) {
@@ -1256,6 +1392,14 @@ function buildMessageNode(m) {
   const bubble = el('div', `msg-bubble ${mine ? 'user' : 'assistant'}`)
   if (m.text) bubble.appendChild(renderMarkdown(m.text))
   wrap.appendChild(bubble)
+  for (const img of m.images || []) {
+    const dims = img.width > 0 && img.height > 0 ? ` · ${img.width}×${img.height}` : ''
+    const btn = el('button', 'btn small ghost', `🖼 ${img.name || '图片'}${img.bytes ? ` · ${formatFileSize(img.bytes)}` : ''}${dims} · 点击下载`)
+    btn.type = 'button'
+    btn.style.marginTop = '4px'
+    btn.addEventListener('click', () => downloadDetailFile({ attachmentId: img.attachmentId, name: img.name }))
+    wrap.appendChild(btn)
+  }
   for (const f of m.files || []) {
     const btn = el('button', 'btn small ghost', `📎 ${f.name || '附件'}${f.bytes ? ` · ${formatFileSize(f.bytes)}` : ''} · 点击下载`)
     btn.type = 'button'
@@ -1620,6 +1764,7 @@ function wireUi() {
   $('btn-detail-back').addEventListener('click', closeDetail)
   $('detail-send').addEventListener('click', () => sendDetailMessage())
   $('detail-model').addEventListener('click', openDetailModelPicker)
+  $('detail-download-cancel').addEventListener('click', cancelDesktopDownload)
   $('detail-input').addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {

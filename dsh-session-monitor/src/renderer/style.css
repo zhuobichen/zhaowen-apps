@@ -678,6 +678,27 @@ main::-webkit-scrollbar-thumb {
   margin: 0 14px 8px;
 }
 
+.download-box {
+  padding: 7px 10px;
+}
+
+.download-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.download-row .progress-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.download-row .btn {
+  flex: 0 0 auto;
+}
+
 .detail-scroll {
   flex: 1 1 auto;
   min-height: 0;

@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { codexHome } from './codex.js'
-import { createSender, validateSendRequest, callDshBridge } from './send.js'
+import { createSender, validateSendRequest, callDshBridge, sendDshAttachmentViaBridge } from './send.js'
 import { resolveSessionFile } from './history.js'
 import { DshMetadata, dshHomeFromSessionsRoot } from './dsh-meta.js'
 import { DeviceStore, rolePermissions } from './devices.js'
@@ -27,6 +27,9 @@ const APP_DIR = path.resolve(__dirname, '..')
 const RENDERER_DIR = path.join(__dirname, 'renderer')
 const POLL_MS = 1500
 export const DEFAULT_PORT = Number(process.env.DSH_MONITOR_PORT) || 47810
+const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
+const MAX_ATTACHMENT_META = 64 * 1024
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 /* ---------------- 应用目录与配置 ---------------- */
 
@@ -444,6 +447,71 @@ function readJsonBody(req) {
   })
 }
 
+/**
+ * 手机上传附件使用自定义流式帧：`DSM1`(4) + 元数据长度(4, BE) + 元数据 JSON + 原始文件字节。
+ * 这样长文字说明不必塞进 URL/Header，也不会把大文件读进内存。字节先落到临时文件，
+ * 同时计算 sha256，供回执幂等与校验使用；之后直接流式转给 DSH 桥。
+ */
+async function readFramedUpload(req, tmpDir) {
+  let filePath = ''
+  let handle = null
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true })
+    filePath = path.join(tmpDir, `upload-${process.pid}-${crypto.randomUUID()}.bin`)
+    handle = await fs.promises.open(filePath, 'w')
+    const hash = crypto.createHash('sha256')
+    let pending = Buffer.alloc(0)
+    let metaLen = -1
+    let meta = null
+    let bytes = 0
+    for await (const chunk of req) {
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk
+      if (metaLen < 0) {
+        if (pending.length < 8) continue
+        if (pending.subarray(0, 4).toString('ascii') !== 'DSM1') {
+          throw Object.assign(new Error('附件上传格式不正确'), { code: 'BAD_UPLOAD_FRAME' })
+        }
+        metaLen = pending.readUInt32BE(4)
+        if (metaLen < 2 || metaLen > MAX_ATTACHMENT_META) {
+          throw Object.assign(new Error('附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
+        }
+        pending = pending.subarray(8)
+      }
+      if (!meta) {
+        if (pending.length < metaLen) continue
+        const raw = pending.subarray(0, metaLen).toString('utf8')
+        pending = pending.subarray(metaLen)
+        try {
+          meta = JSON.parse(raw)
+        } catch {
+          throw Object.assign(new Error('附件元数据不是合法 JSON'), { code: 'BAD_UPLOAD_META' })
+        }
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+          throw Object.assign(new Error('附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
+        }
+      }
+      if (pending.length) {
+        bytes += pending.length
+        if (bytes > MAX_ATTACHMENT_BYTES) {
+          throw Object.assign(new Error(`附件过大（上限 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB）`), { code: 'UPLOAD_TOO_LARGE' })
+        }
+        hash.update(pending)
+        await handle.write(pending)
+        pending = Buffer.alloc(0)
+      }
+    }
+    if (!meta) throw Object.assign(new Error('附件上传不完整'), { code: 'UPLOAD_INCOMPLETE' })
+    if (bytes === 0) throw Object.assign(new Error('附件内容为空'), { code: 'EMPTY_ATTACHMENT' })
+    await handle.close()
+    handle = null
+    return { ok: true, meta, filePath, bytes, sha256: hash.digest('hex') }
+  } catch (error) {
+    try { if (handle) await handle.close() } catch { /* ignore */ }
+    try { if (filePath) fs.rmSync(filePath, { force: true }) } catch { /* ignore */ }
+    return { ok: false, code: error && error.code ? error.code : 'UPLOAD_FAILED', error: error && error.message ? error.message : String(error) }
+  }
+}
+
 function networkUrls(port) {
   const urls = []
   try {
@@ -653,6 +721,58 @@ export function createHttpServer(token, version = '0.0.0') {
       sendJson(res, 200, result)
       return
     }
+    // 下载前预检：明确告诉客户端文件名、真实大小，以及该文件是否通过本会话白名单校验
+    if (method === 'GET' && url.pathname === '/api/mobile/file-info') {
+      if (!perms.read) {
+        fail(403, 'FORBIDDEN', '该设备没有下载文件的权限')
+        return
+      }
+      const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
+      const sessionId = url.searchParams.get('sessionId') || ''
+      const attachmentId = url.searchParams.get('attachmentId') || ''
+      const filePath = url.searchParams.get('path') || ''
+      let file
+      try {
+        file = resolveSessionFile({
+          source,
+          sessionsRoot,
+          codexRoot: lastSnapshot?.codexRoot || codexHome(),
+          sessionId,
+          attachmentId,
+          filePath,
+        })
+      } catch (error) {
+        file = { ok: false, code: 'FILE_RESOLVE_FAILED', error: error && error.message ? error.message : String(error) }
+      }
+      if (!file || !file.ok) {
+        sendJson(res, 200, {
+          ok: true,
+          allowed: false,
+          code: (file && file.code) || 'FILE_NOT_REFERENCED',
+          error: (file && file.error) || '该文件不在本会话对话中，不允许下载',
+        })
+        return
+      }
+      let st
+      try {
+        st = fs.statSync(file.path)
+        if (!st.isFile()) throw new Error('not a file')
+      } catch {
+        sendJson(res, 200, { ok: true, allowed: false, code: 'FILE_NOT_FOUND', error: '文件不存在或不可读' })
+        return
+      }
+      sendJson(res, 200, {
+        ok: true,
+        allowed: true,
+        name: file.name || path.basename(file.path) || 'download',
+        bytes: st.size,
+        kind: file.kind || (file.attachmentId ? 'file' : 'link'),
+        attachmentId: file.attachmentId || '',
+        mode: 'attachment',
+        check: '仅允许下载本会话对话中真实引用过的文件',
+      })
+      return
+    }
     // 手机端文件传输通道：只放行本会话对话里出现过的附件 / 本地 Markdown 链接
     if (method === 'GET' && url.pathname === '/api/mobile/file') {
       if (!perms.read) {
@@ -828,6 +948,125 @@ export function createHttpServer(token, version = '0.0.0') {
         return
       }
       sendJson(res, 200, { ok: true, ...receiptsStore.public(receipt) })
+      return
+    }
+    // 手机端：上传一个文件/图片并发送到当前 DSH 会话（原始字节流 + 元数据前缀帧）
+    if (method === 'POST' && url.pathname === '/api/mobile/send-attachment') {
+      if (!perms.send) {
+        fail(403, 'FORBIDDEN', '该设备没有发送权限（请在电脑端把设备权限改为「可发送」）')
+        req.resume()
+        return
+      }
+      const declared = Number(req.headers['content-length'] || 0)
+      if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + MAX_ATTACHMENT_META + 16) {
+        req.resume()
+        fail(413, 'UPLOAD_TOO_LARGE', `附件过大（上限 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB）`)
+        return
+      }
+      const tmpDir = path.join(appDataDir(), 'tmp', 'uploads')
+      const framed = await readFramedUpload(req, tmpDir)
+      if (!framed.ok) {
+        fail(framed.code === 'UPLOAD_TOO_LARGE' ? 413 : 400, framed.code, framed.error)
+        return
+      }
+      try {
+        const meta = framed.meta
+        const source = meta.source === 'codex' ? 'codex' : (meta.source === 'dsh' ? 'dsh' : '')
+        const sessionId = typeof meta.sessionId === 'string' ? meta.sessionId : ''
+        const kind = meta.kind === 'image' ? 'image' : 'file'
+        const mediaType = typeof meta.mediaType === 'string' ? meta.mediaType.trim().toLowerCase() : ''
+        const text = typeof meta.text === 'string' ? meta.text.trim() : ''
+        const requestId = typeof meta.clientRequestId === 'string' ? meta.clientRequestId.trim() : ''
+        let name = typeof meta.name === 'string' ? meta.name.split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f"]/g, '_').trim() : ''
+        if (!name) name = kind === 'image' ? 'photo' : 'file'
+        name = name.slice(0, 180)
+        if (source !== 'dsh') {
+          fail(400, 'UNSUPPORTED_SOURCE', '目前只支持向 DSH 会话上传附件；Codex 会话暂不支持')
+          return
+        }
+        if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId)) {
+          fail(400, 'INVALID_SESSION_ID', '会话 ID 格式不正确')
+          return
+        }
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,120}$/.test(requestId)) {
+          fail(400, 'INVALID_REQUEST_ID', '缺少或非法的客户端请求编号 clientRequestId')
+          return
+        }
+        if (text.length > 16000 || text.includes('\u0000')) {
+          fail(400, 'INVALID_TEXT', '文字说明过长或包含非法字符')
+          return
+        }
+        if (kind === 'image' && !IMAGE_MEDIA_TYPES.has(mediaType)) {
+          fail(400, 'UNSUPPORTED_IMAGE_TYPE', '只支持 PNG / JPEG / WebP / GIF 图片；其他格式请按文件上传')
+          return
+        }
+        const identity = { deviceId: deviceId || 'local', source, sessionId, requestId }
+        const fingerprint = sha256Text(JSON.stringify({
+          text,
+          kind,
+          name,
+          mediaType: kind === 'image' ? mediaType : '',
+          sha256: framed.sha256,
+        }))
+        const existing = receiptsStore ? receiptsStore.get(identity) : null
+        if (existing) {
+          if (existing.textHash !== fingerprint) {
+            fail(409, 'REQUEST_CONFLICT', '同一个请求编号对应了不同内容')
+            return
+          }
+          if (existing.state === 'pending') {
+            fail(409, 'REQUEST_IN_PROGRESS', '同一个请求正在处理中，请稍候重试')
+            return
+          }
+          sendJson(res, 200, {
+            ok: existing.state !== 'failed',
+            accepted: existing.state === 'queued' || existing.state === 'accepted' || existing.state === 'delivered',
+            ...receiptsStore.public(existing),
+          })
+          return
+        }
+        const receipt = receiptsStore ? receiptsStore.create({ ...identity, text, textHash: fingerprint }) : null
+        let result
+        try {
+          result = await sendDshAttachmentViaBridge({
+            appDataDir: appDataDir(),
+            dshHome: currentDshHome(),
+            sessionId,
+            text,
+            requestId,
+            kind,
+            name,
+            mediaType,
+            contentLength: framed.bytes,
+            openStream: () => fs.createReadStream(framed.filePath),
+          })
+        } catch (error) {
+          result = { ok: false, code: 'SEND_FAILED', error: error && error.message ? error.message : String(error) }
+        }
+        if (receipt) {
+          if (result.ok) {
+            receiptsStore.update(receipt, { state: 'queued', messageId: result.messageId || requestId, via: result.via || 'dsh-bridge' })
+          } else {
+            const state = result.code === 'BRIDGE_TIMEOUT' || result.code === 'UNKNOWN_DELIVERY' ? 'unknown' : 'failed'
+            receiptsStore.update(receipt, { state, error: result.error || '上传发送失败' })
+          }
+        }
+        const status = result.ok ? 200 : result.code === 'BRIDGE_UNAVAILABLE' ? 400 : 400
+        sendJson(res, status, {
+          ok: Boolean(result.ok),
+          accepted: Boolean(result.accepted),
+          requestId,
+          state: receipt ? receipt.state : (result.ok ? 'queued' : 'failed'),
+          messageId: receipt ? receipt.messageId : (result.messageId || null),
+          via: result.via || null,
+          kind,
+          attachment: result.attachment || null,
+          code: result.code || '',
+          error: result.error || '',
+        })
+      } finally {
+        try { fs.rmSync(framed.filePath, { force: true }) } catch { /* ignore */ }
+      }
       return
     }
     // 手机端：给对应会话发消息（仅文本；投递回执 ≠ 模型已回复）

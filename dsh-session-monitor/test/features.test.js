@@ -8,6 +8,8 @@ import http from 'node:http'
 import { resolveSessionFile } from '../src/history.js'
 import { createBridgeHandler } from '../bridge/dsh-plugin/index.js'
 import { createSender } from '../src/send.js'
+import { readDshHistory } from '../src/history.js'
+import { sendDshAttachmentViaBridge } from '../src/send.js'
 
 function frame(obj) {
   return zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + '\n'))
@@ -96,6 +98,149 @@ test('DSH 桥未运行时发送明确失败，不再走 headless 假成功', asy
     assert.equal(result.ok, false)
     assert.equal(result.code, 'BRIDGE_UNAVAILABLE')
   } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DSH 桥附件上传：原始流进入图片/文件上传服务，再用 receipt 提示目标会话', async () => {
+  const calls = { uploads: [], prompts: [] }
+  const fileUploads = {
+    uploadImageStream: async (request) => {
+      let bytes = 0
+      for await (const chunk of request.data) bytes += chunk.length
+      calls.uploads.push({ type: 'image', sessionId: request.sessionId, name: request.name, mediaType: request.mediaType, bytes })
+      return { receiptId: 'receipt-image-1', image: { attachmentId: `sha256:${'c'.repeat(64)}`, mediaType: 'image/jpeg', bytes, width: 4, height: 3, name: request.name } }
+    },
+    uploadStream: async (request) => {
+      let bytes = 0
+      for await (const chunk of request.data) bytes += chunk.length
+      calls.uploads.push({ type: 'file', sessionId: request.sessionId, name: request.name, bytes })
+      return { receiptId: 'receipt-file-1', file: { attachmentId: `sha256:${'d'.repeat(64)}`, name: request.name, bytes } }
+    },
+  }
+  const ctx = {
+    get: (name) => name === 'fileUploads' ? fileUploads : undefined,
+    sessionController: {
+      prompt: async (request) => { calls.prompts.push(request) },
+    },
+  }
+  const token = 'bridge-token-attachment-123456'
+  const server = http.createServer((req, res) => { Promise.resolve(createBridgeHandler(ctx, token)(req, res)).catch(() => res.end()) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const unauth = await fetch(`${base}/send-attachment?sessionId=session-abc123&kind=file&name=a.txt`, { method: 'POST', body: 'hi' })
+    assert.equal(unauth.status, 401)
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+    const imageUrl = new URL(`${base}/send-attachment`)
+    for (const [k, v] of Object.entries({ sessionId: 'session-abc123', kind: 'image', name: 'photo.jpg', mediaType: 'image/jpeg', requestId: 'req-image-12345678', text: '看图' })) imageUrl.searchParams.set(k, v)
+    const imageRes = await fetch(imageUrl, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
+      body: jpeg,
+    })
+    const imageBody = await imageRes.json()
+    assert.equal(imageRes.status, 200)
+    assert.equal(imageBody.ok, true)
+    assert.equal(imageBody.receiptId, 'receipt-image-1')
+    assert.equal(calls.uploads[0].type, 'image')
+    assert.equal(calls.uploads[0].bytes, jpeg.length)
+    assert.equal(calls.prompts[0].sessionId, 'session-abc123')
+    assert.equal(calls.prompts[0].content[0].text, '看图')
+    assert.deepEqual(calls.prompts[0].content[1], { type: 'file', receiptId: 'receipt-image-1' })
+    // 未支持图片类型必须拒绝，且不应调用上传服务
+    const badUrl = new URL(`${base}/send-attachment`)
+    for (const [k, v] of Object.entries({ sessionId: 'session-abc123', kind: 'image', name: 'photo.heic', mediaType: 'image/heic' })) badUrl.searchParams.set(k, v)
+    const bad = await fetch(badUrl, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: 'not-an-image' })
+    assert.equal(bad.status, 400)
+    assert.equal((await bad.json()).code, 'UNSUPPORTED_IMAGE_TYPE')
+    assert.equal(calls.uploads.length, 1)
+    // 普通文件（可带空文字说明）
+    const fileUrl = new URL(`${base}/send-attachment`)
+    for (const [k, v] of Object.entries({ sessionId: 'session-abc123', kind: 'file', name: 'report.pdf', requestId: 'req-file-12345678' })) fileUrl.searchParams.set(k, v)
+    const fileRes = await fetch(fileUrl, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: 'pdf-bytes' })
+    const fileBody = await fileRes.json()
+    assert.equal(fileBody.ok, true)
+    assert.equal(fileBody.receiptId, 'receipt-file-1')
+    assert.equal(calls.uploads[1].type, 'file')
+    assert.equal(calls.prompts[1].content.length, 1)
+    assert.deepEqual(calls.prompts[1].content[0], { type: 'file', receiptId: 'receipt-file-1' })
+  } finally {
+    server.close()
+  }
+})
+
+test('图片附件历史：提取 image block，并只允许下载本会话引用的图片对象', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-image-'))
+  try {
+    const hex = 'e'.repeat(64)
+    const image = { attachmentId: `sha256:${hex}`, mediaType: 'image/jpeg', bytes: 12, width: 64, height: 48, name: 'photo.jpg' }
+    const object = path.join(root, 'attachments', 'v1', 'objects', hex.slice(0, 2), hex)
+    fs.mkdirSync(path.dirname(object), { recursive: true })
+    fs.writeFileSync(object, 'jpeg-bytes!!')
+    const session = path.join(root, 'sessions', 'ws', 'session-image1234', 'session.v4.jsonl.zstd')
+    fs.mkdirSync(path.dirname(session), { recursive: true })
+    fs.writeFileSync(session, Buffer.concat([
+      frame({ type: 'session', version: 4, id: 'session-image1234', cwd: 'D:\\work' }),
+      frame({ type: 'user/message', seq: 0, time: 1000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '看这张图' }, { type: 'image', attachment: image }] } }),
+    ]))
+    const sessionsRoot = path.join(root, 'sessions')
+    const hist = readDshHistory({ sessionsRoot, sessionId: 'session-image1234', limit: 10 })
+    assert.equal(hist.ok, true)
+    assert.equal(hist.messages[0].text, '看这张图')
+    assert.equal(hist.messages[0].images.length, 1)
+    assert.equal(hist.messages[0].images[0].name, 'photo.jpg')
+    assert.equal(hist.messages[0].images[0].width, 64)
+    const resolved = resolveSessionFile({ source: 'dsh', sessionsRoot, sessionId: 'session-image1234', attachmentId: `sha256:${hex}` })
+    assert.equal(resolved.ok, true)
+    assert.equal(resolved.kind, 'image')
+    assert.equal(resolved.path, object)
+    const deny = resolveSessionFile({ source: 'dsh', sessionsRoot, sessionId: 'session-image1234', attachmentId: `sha256:${'f'.repeat(64)}` })
+    assert.equal(deny.ok, false)
+    assert.equal(deny.code, 'FILE_NOT_REFERENCED')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('sendDshAttachmentViaBridge：原始字节流 + 查询元数据，桥接受后返回回执', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-stream-'))
+  let captured = null
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      captured = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), bytes: Buffer.concat(chunks).toString('utf8'), auth: req.headers.authorization }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, accepted: true, messageId: captured.query.requestId, attachment: { name: 'note.txt', bytes: 5 } }))
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    fs.writeFileSync(path.join(root, 'monitor-bridge.json'), JSON.stringify({ port: server.address().port, token: 'bridge-secret-1234567890' }))
+    fs.writeFileSync(path.join(root, 'payload.txt'), 'hello')
+    const result = await sendDshAttachmentViaBridge({
+      appDataDir: root,
+      dshHome: root,
+      env: {},
+      sessionId: 'session-abc123',
+      text: '说明',
+      requestId: 'req-stream-12345678',
+      kind: 'file',
+      name: 'note.txt',
+      mediaType: '',
+      contentLength: 5,
+      openStream: () => fs.createReadStream(path.join(root, 'payload.txt')),
+    })
+    assert.equal(result.ok, true)
+    assert.equal(captured.method, 'POST')
+    assert.equal(captured.path, '/send-attachment')
+    assert.equal(captured.query.text, '说明')
+    assert.equal(captured.bytes, 'hello')
+    assert.equal(captured.auth, 'Bearer bridge-secret-1234567890')
+  } finally {
+    server.close()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

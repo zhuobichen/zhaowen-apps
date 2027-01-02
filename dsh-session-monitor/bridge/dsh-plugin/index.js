@@ -22,6 +22,8 @@ export const inject = ['sessionController']
 
 const MAX_BODY = 32 * 1024
 const MAX_TEXT = 16000
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 function stateDir() {
   return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'plugins', 'dsh-session-monitor-bridge')
@@ -84,9 +86,41 @@ function safeEqual(a, b) {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
+function cleanUploadName(raw, fallback) {
+  let name = typeof raw === 'string' ? raw : ''
+  name = name.split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f"]/g, '_').trim()
+  if (!name) name = fallback
+  return name.slice(0, 180)
+}
+
+/** Yield the request body while enforcing an exact upper bound on bytes. */
+async function* boundedUpload(req, declaredLength, limit) {
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > limit) {
+      const error = new Error(`附件过大（上限 ${Math.floor(limit / 1024 / 1024)} MB）`)
+      error.code = 'UPLOAD_TOO_LARGE'
+      throw error
+    }
+    yield chunk
+  }
+  if (declaredLength !== null && total !== declaredLength) {
+    const error = new Error('附件上传中断，接收字节数与声明不一致')
+    error.code = 'UPLOAD_INCOMPLETE'
+    throw error
+  }
+  if (total === 0) {
+    const error = new Error('附件内容为空')
+    error.code = 'EMPTY_ATTACHMENT'
+    throw error
+  }
+}
+
 export function createBridgeHandler(ctx, token) {
   return async (req, res) => {
     const method = String(req.method || 'GET').toUpperCase()
+    const reqUrl = new URL(String(req.url || '/'), 'http://127.0.0.1')
     if (method === 'GET' && req.url === '/health') {
       sendJson(res, 200, { ok: true, service: 'dsh-session-monitor-bridge' })
       return
@@ -95,6 +129,113 @@ export function createBridgeHandler(ctx, token) {
     const expected = `Bearer ${token}`
     if (!safeEqual(header, expected)) {
       sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: '令牌不正确' })
+      return
+    }
+    // 在同一个请求里：先把原始字节流交给 DSH 的文件/图片上传服务，拿到同会话的
+    // staged receipt，再用这个 receipt 发一条 prompt（可带文字说明）。手机端一次
+    // 调用即可完成「上传 + 发到当前会话」，不需要把大文件转成 base64。
+    if (method === 'POST' && reqUrl.pathname === '/send-attachment') {
+      const sessionId = reqUrl.searchParams.get('sessionId') || ''
+      const kind = reqUrl.searchParams.get('kind') === 'image' ? 'image' : 'file'
+      const mediaType = String(reqUrl.searchParams.get('mediaType') || '').trim().toLowerCase()
+      const text = String(reqUrl.searchParams.get('text') || '').trim()
+      const providedId = String(reqUrl.searchParams.get('requestId') || '').trim()
+      const requestId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,120}$/.test(providedId) ? providedId : randomUUID()
+      const name = cleanUploadName(reqUrl.searchParams.get('name'), kind === 'image' ? 'photo' : 'file')
+      if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '会话 ID 格式不正确' })
+        return
+      }
+      if (text.length > MAX_TEXT) {
+        sendJson(res, 400, { ok: false, code: 'TEXT_TOO_LONG', error: `文字说明过长（最多 ${MAX_TEXT} 字）` })
+        return
+      }
+      if (kind === 'image' && !IMAGE_TYPES.has(mediaType)) {
+        sendJson(res, 400, { ok: false, code: 'UNSUPPORTED_IMAGE_TYPE', error: '只支持 PNG / JPEG / WebP / GIF 图片；其他格式请按文件上传' })
+        return
+      }
+      const rawLength = req.headers['content-length']
+      const declaredLength = rawLength === undefined ? null : Number(rawLength)
+      if (declaredLength !== null && (!Number.isFinite(declaredLength) || declaredLength < 0)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_LENGTH', error: '附件长度不合法' })
+        return
+      }
+      if (declaredLength !== null && declaredLength > MAX_UPLOAD_BYTES) {
+        sendJson(res, 413, { ok: false, code: 'UPLOAD_TOO_LARGE', error: `附件过大（上限 ${MAX_UPLOAD_BYTES / 1024 / 1024} MB）` })
+        req.resume()
+        return
+      }
+      if (declaredLength === 0) {
+        sendJson(res, 400, { ok: false, code: 'EMPTY_ATTACHMENT', error: '附件内容为空' })
+        return
+      }
+      const fileUploads = typeof ctx.get === 'function' ? ctx.get('fileUploads') : ctx.fileUploads
+      if (!fileUploads || typeof fileUploads.uploadStream !== 'function' || typeof fileUploads.uploadImageStream !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'UPLOAD_UNAVAILABLE', error: '当前 DSH 没有附件上传服务，请升级并重启 DSH' })
+        req.resume()
+        return
+      }
+      const controller = new AbortController()
+      const onClose = () => { if (!res.writableEnded) controller.abort() }
+      res.on('close', onClose)
+      let uploaded
+      try {
+        const data = boundedUpload(req, declaredLength, MAX_UPLOAD_BYTES)
+        if (kind === 'image') {
+          uploaded = await fileUploads.uploadImageStream({
+            sessionId,
+            data,
+            mediaType,
+            signal: controller.signal,
+            name,
+          })
+        } else {
+          uploaded = await fileUploads.uploadStream({
+            sessionId,
+            data,
+            signal: controller.signal,
+            name,
+          })
+        }
+      } catch (error) {
+        if (!res.writableEnded) {
+          const tooLarge = error && error.code === 'UPLOAD_TOO_LARGE'
+          sendJson(res, tooLarge ? 413 : 400, {
+            ok: false,
+            code: error && error.code ? error.code : 'UPLOAD_FAILED',
+            error: error && error.message ? error.message : String(error),
+          })
+        }
+        return
+      } finally {
+        res.off('close', onClose)
+      }
+      const attachment = kind === 'image' ? uploaded.image : uploaded.file
+      const content = []
+      if (text) content.push({ type: 'text', text })
+      content.push({ type: 'file', receiptId: uploaded.receiptId })
+      try {
+        await ctx.sessionController.prompt(
+          { requestId, sessionId, mode: 'queue', content },
+          AbortSignal.timeout(30000),
+        )
+        sendJson(res, 200, {
+          ok: true,
+          accepted: true,
+          sessionId,
+          messageId: requestId,
+          kind,
+          receiptId: uploaded.receiptId,
+          attachment,
+        })
+      } catch (error) {
+        const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+        sendJson(res, timedOut ? 504 : 400, {
+          ok: false,
+          code: timedOut ? 'UNKNOWN_DELIVERY' : (error && error.code ? error.code : 'PROMPT_FAILED'),
+          error: error && error.message ? error.message : String(error),
+        })
+      }
       return
     }
     if (method === 'GET' && req.url === '/models') {

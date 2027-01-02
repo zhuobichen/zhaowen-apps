@@ -2,13 +2,18 @@ package com.zhaowen.dshmonitor;
 
 import android.Manifest;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.OpenableColumns;
 import android.text.TextUtils;
 import android.text.method.LinkMovementMethod;
 import android.util.TypedValue;
@@ -32,6 +37,8 @@ import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -68,7 +75,9 @@ public class SessionDetailActivity extends AppCompatActivity {
     private LinearLayout messageList;
     private ScrollView scroll;
     private EditText input;
-    private MaterialButton btnSend, btnNewHint, btnModel;
+    private MaterialButton btnSend, btnNewHint, btnModel, btnAttach, btnRemoveAttachment, downloadCancel;
+    private LinearLayout attachmentBar, downloadBox;
+    private TextView attachmentChip, downloadLabel;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean loadingHistory = new AtomicBoolean(false);
     private final AtomicBoolean loadingOlder = new AtomicBoolean(false);
@@ -88,7 +97,21 @@ public class SessionDetailActivity extends AppCompatActivity {
     private DshApi.ModelsResult models = null;
     private String pendingDownloadUrl = null;
     private String pendingDownloadName = null;
+    private long pendingDownloadBytes = 0;
     private static final int REQ_STORAGE_DOWNLOAD = 2101;
+    private static final int REQ_PICK_IMAGE = 2201;
+    private static final int REQ_PICK_FILE = 2202;
+    private static final long MAX_ATTACHMENT_BYTES = 100L * 1024 * 1024;
+    private static final long IMAGE_MAX_BYTES = 50L * 1024 * 1024;
+    private PendingAttachment pendingAttachment = null;
+    private long activeDownloadId = -1;
+    private long downloadTotalBytes = 0;
+    private long downloadLastBytes = 0;
+    private long downloadLastAt = 0;
+    private double downloadSpeed = 0;
+    private String downloadFileName = "";
+    private long downloadStartedAt = 0;
+    private boolean downloadDone = false;
 
     private static class LocalEcho {
         String requestId;
@@ -97,7 +120,26 @@ public class SessionDetailActivity extends AppCompatActivity {
         String state = "sending";
         String error = "";
         String messageId = "";
+        String attachmentPath = "";
+        String attachmentName = "";
+        String attachmentMime = "";
+        String attachmentKind = "";
+        long attachmentBytes;
     }
+
+    private static class PendingAttachment {
+        String path = "";
+        String name = "";
+        String mime = "";
+        String kind = "file";
+        long bytes;
+    }
+
+    private final Runnable downloadTick = new Runnable() {
+        @Override public void run() {
+            pollDownload();
+        }
+    };
 
     private final Runnable poll = new Runnable() {
         @Override public void run() {
@@ -141,9 +183,20 @@ public class SessionDetailActivity extends AppCompatActivity {
         btnSend = findViewById(R.id.btnSend);
         btnNewHint = findViewById(R.id.btnNewHint);
         btnModel = findViewById(R.id.btnModel);
+        btnAttach = findViewById(R.id.btnAttach);
+        btnRemoveAttachment = findViewById(R.id.btnRemoveAttachment);
+        attachmentBar = findViewById(R.id.attachmentBar);
+        attachmentChip = findViewById(R.id.attachmentChip);
+        downloadBox = findViewById(R.id.downloadBox);
+        downloadLabel = findViewById(R.id.downloadLabel);
+        downloadCancel = findViewById(R.id.downloadCancel);
         applyHeader();
         btnSend.setOnClickListener(v -> sendMessage());
         btnModel.setOnClickListener(v -> loadModels(true));
+        btnAttach.setOnClickListener(v -> showAttachPicker());
+        btnRemoveAttachment.setOnClickListener(v -> clearPendingAttachment());
+        downloadCancel.setOnClickListener(v -> cancelActiveDownload());
+        btnAttach.setVisibility("dsh".equals(source) ? View.VISIBLE : View.GONE);
         if (!"dsh".equals(source)) btnModel.setVisibility(View.GONE);
         btnNewHint.setOnClickListener(v -> {
             newCount = 0;
@@ -171,6 +224,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         handler.post(tick);
         updateSendEnabled();
         if ("dsh".equals(source)) loadModels(false);
+        updateAttachmentUi();
     }
 
     @Override protected void onPause() {
@@ -182,6 +236,11 @@ public class SessionDetailActivity extends AppCompatActivity {
     @Override protected void onDestroy() {
         handler.removeCallbacks(poll);
         handler.removeCallbacks(tick);
+        handler.removeCallbacks(downloadTick);
+        if (pendingAttachment != null) {
+            deleteOutboxFile(pendingAttachment.path);
+            pendingAttachment = null;
+        }
         super.onDestroy();
     }
 
@@ -291,6 +350,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         for (int i = localEchoes.size() - 1; i >= 0; i--) {
             String rid = localEchoes.get(i).requestId;
             if (rpcIds.contains(rid) || msgIds.contains(rid)) {
+                deleteOutboxFile(localEchoes.get(i).attachmentPath);
                 localEchoes.remove(i);
                 SendStore.removeOutcome(this, rid);
             }
@@ -311,6 +371,11 @@ public class SessionDetailActivity extends AppCompatActivity {
                 e.text = p.text;
                 e.at = p.at;
                 e.state = "sending";
+                e.attachmentPath = p.attachmentPath;
+                e.attachmentName = p.attachmentName;
+                e.attachmentMime = p.attachmentMime;
+                e.attachmentKind = p.attachmentKind;
+                e.attachmentBytes = p.attachmentBytes;
                 localEchoes.add(e);
                 byId.put(e.requestId, e);
             } else if ("sending".equals(e.state) || e.state.isEmpty()) {
@@ -325,6 +390,11 @@ public class SessionDetailActivity extends AppCompatActivity {
                 e.requestId = o.requestId;
                 e.text = o.text;
                 e.at = o.at;
+                e.attachmentPath = o.attachmentPath;
+                e.attachmentName = o.attachmentName;
+                e.attachmentMime = o.attachmentMime;
+                e.attachmentKind = o.attachmentKind;
+                e.attachmentBytes = o.attachmentBytes;
                 localEchoes.add(e);
                 byId.put(e.requestId, e);
             }
@@ -368,6 +438,9 @@ public class SessionDetailActivity extends AppCompatActivity {
             m.localRequestId = e.requestId;
             m.localState = e.state;
             m.localError = e.error;
+            m.localAttachmentName = e.attachmentName;
+            m.localAttachmentBytes = e.attachmentBytes;
+            m.localAttachmentKind = e.attachmentKind;
             out.add(m);
         }
         return out;
@@ -639,7 +712,15 @@ public class SessionDetailActivity extends AppCompatActivity {
                     && ((android.text.Spanned) rendered).getSpans(0, rendered.length(), android.text.style.ClickableSpan.class).length > 0) {
                 body.setMovementMethod(LinkMovementMethod.getInstance());
                 body.setHighlightColor(0x00000000);
+            } else {
+                body.setTextIsSelectable(true);
             }
+            // 长按任意消息打开「选择并复制」面板：里面是可自由选区的整段文字，
+            // 也提供一键复制全文，避免 LinkMovementMethod 抢走长按手势。
+            body.setOnLongClickListener(v -> {
+                showTextSelectionDialog(m.text);
+                return true;
+            });
             body.setBackgroundResource(mine ? R.drawable.bg_bubble_user : R.drawable.bg_bubble_assistant);
             body.setPadding(dp(12), dp(9), dp(12), dp(9));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -647,6 +728,42 @@ public class SessionDetailActivity extends AppCompatActivity {
             body.setLayoutParams(lp);
             body.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * (mine ? 0.86f : 0.94f)));
             wrap.addView(body);
+        }
+
+        if (m.pending && !TextUtils.isEmpty(m.localAttachmentName)) {
+            TextView localFile = new TextView(this);
+            String kind = "image".equals(m.localAttachmentKind) ? "🖼 " : "📎 ";
+            localFile.setText(kind + m.localAttachmentName
+                    + (m.localAttachmentBytes > 0 ? " · " + formatFileSize(m.localAttachmentBytes) : "")
+                    + " · " + ("sending".equals(m.localState) ? "发送中…" : "待发送"));
+            localFile.setTextSize(13);
+            localFile.setTextColor(getColor(R.color.teal));
+            localFile.setPadding(dp(10), dp(6), dp(10), dp(6));
+            localFile.setBackgroundResource(R.drawable.bg_bubble_assistant);
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = dp(4);
+            localFile.setLayoutParams(flp);
+            localFile.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * 0.9f));
+            wrap.addView(localFile);
+        }
+
+        for (DshApi.ImageRef img : m.images) {
+            TextView image = new TextView(this);
+            StringBuilder label = new StringBuilder("🖼 ").append(TextUtils.isEmpty(img.name) ? "图片" : img.name);
+            if (img.bytes > 0) label.append(" · ").append(formatFileSize(img.bytes));
+            if (img.width > 0 && img.height > 0) label.append(" · ").append(img.width).append("×").append(img.height);
+            label.append(" · 点击下载");
+            image.setText(label.toString());
+            image.setTextSize(13);
+            image.setTextColor(getColor(R.color.teal));
+            image.setPadding(dp(10), dp(6), dp(10), dp(6));
+            image.setBackgroundResource(R.drawable.bg_bubble_assistant);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.topMargin = dp(4);
+            image.setLayoutParams(ilp);
+            image.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * 0.9f));
+            image.setOnClickListener(v -> preflightAndDownload(img.attachmentId, null, img.name));
+            wrap.addView(image);
         }
 
         for (DshApi.FileRef f : m.files) {
@@ -661,7 +778,7 @@ public class SessionDetailActivity extends AppCompatActivity {
             flp.topMargin = dp(4);
             file.setLayoutParams(flp);
             file.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * 0.9f));
-            file.setOnClickListener(v -> downloadAttachment(f));
+            file.setOnClickListener(v -> preflightAndDownload(f.attachmentId, null, f.name));
             wrap.addView(file);
         }
 
@@ -690,41 +807,107 @@ public class SessionDetailActivity extends AppCompatActivity {
 
     /* ---------------- 发送 ---------------- */
 
+    /** 长按消息：弹出可自由选定文字的只读面板，也可一键复制全文。 */
+    private void showTextSelectionDialog(final String text) {
+        if (TextUtils.isEmpty(text)) return;
+        final TextView selectable = new TextView(this);
+        selectable.setText(text);
+        selectable.setTextSize(15);
+        selectable.setTextColor(getColor(R.color.ink));
+        selectable.setLineSpacing(dp(3), 1f);
+        selectable.setPadding(dp(18), dp(12), dp(18), dp(12));
+        selectable.setTextIsSelectable(true);
+        selectable.setFocusable(true);
+        selectable.setFocusableInTouchMode(true);
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.addView(selectable);
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("选择并复制文字")
+                .setView(sv)
+                .setPositiveButton("复制全文", (d, w) -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("消息文字", text));
+                            Toast.makeText(this, "已复制全文", Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Exception e) {
+                        Toast.makeText(this, "复制失败", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private PendingAttachment attachmentFromEcho(LocalEcho e) {
+        if (e == null || TextUtils.isEmpty(e.attachmentPath)) return null;
+        PendingAttachment p = new PendingAttachment();
+        p.path = e.attachmentPath;
+        p.name = e.attachmentName;
+        p.mime = e.attachmentMime;
+        p.kind = e.attachmentKind;
+        p.bytes = e.attachmentBytes;
+        return p;
+    }
+
     private void retryEcho(String requestId) {
-        String text = null;
+        LocalEcho old = null;
         for (int i = localEchoes.size() - 1; i >= 0; i--) {
             if (requestId.equals(localEchoes.get(i).requestId)) {
-                text = localEchoes.get(i).text;
+                old = localEchoes.get(i);
                 localEchoes.remove(i);
             }
         }
         SendStore.removeOutcome(this, requestId);
         lastSignature = "";
         renderHistory(mergedMessages(), hasOlder(), false, false);
-        if (text == null) return;
+        if (old == null) return;
         if (!isFresh()) {
             showBanner(true, staleText());
             return;
         }
         if (!sending.compareAndSet(false, true)) return;
-        startSend(text);
+        PendingAttachment att = attachmentFromEcho(old);
+        if (att != null && !new File(att.path).isFile()) {
+            sending.set(false);
+            Toast.makeText(this, "原附件已不存在，无法重试；请重新选择附件", Toast.LENGTH_LONG).show();
+            return;
+        }
+        startSend(old.text, att);
     }
 
     private void sendMessage() {
         final String text = input.getText().toString().trim();
-        if (TextUtils.isEmpty(text)) return;
+        final PendingAttachment att = pendingAttachment;
+        if (TextUtils.isEmpty(text) && att == null) return;
         if (!isFresh()) {
             showBanner(true, staleText());
             Toast.makeText(this, "数据已过期，已暂停发送；请等同步恢复或重新配对", Toast.LENGTH_LONG).show();
             return;
         }
         if (!sending.compareAndSet(false, true)) return;
+        if (att != null && !new File(att.path).isFile()) {
+            sending.set(false);
+            Toast.makeText(this, "附件文件已不存在，请重新选择", Toast.LENGTH_LONG).show();
+            clearPendingAttachment();
+            return;
+        }
         // 只清空本次提交的文字；之后用户新输入的草稿不会被失败结果覆盖
-        startSend(text);
+        startSend(text, att);
         input.setText("");
+        if (att != null) {
+            pendingAttachment = null;
+            updateAttachmentUi();
+        }
     }
 
-    private void startSend(final String text) {
+    private void startSend(final String text, final PendingAttachment att) {
+        if (att != null && !new File(att.path).isFile()) {
+            sending.set(false);
+            Toast.makeText(this, "附件文件已不存在，请重新选择", Toast.LENGTH_LONG).show();
+            return;
+        }
         updateSendEnabled();
         btnSend.setText("发送中…");
         final String requestId = UUID.randomUUID().toString();
@@ -733,6 +916,13 @@ public class SessionDetailActivity extends AppCompatActivity {
         echo.text = text;
         echo.at = System.currentTimeMillis();
         echo.state = "sending";
+        if (att != null) {
+            echo.attachmentPath = att.path;
+            echo.attachmentName = att.name;
+            echo.attachmentMime = att.mime;
+            echo.attachmentKind = att.kind;
+            echo.attachmentBytes = att.bytes;
+        }
         localEchoes.add(echo);
         final SendStore.Pending pending = new SendStore.Pending();
         pending.requestId = requestId;
@@ -740,13 +930,204 @@ public class SessionDetailActivity extends AppCompatActivity {
         pending.sessionId = sessionId;
         pending.text = text;
         pending.at = echo.at;
+        if (att != null) {
+            pending.attachmentPath = att.path;
+            pending.attachmentName = att.name;
+            pending.attachmentMime = att.mime;
+            pending.attachmentKind = att.kind;
+            pending.attachmentBytes = att.bytes;
+        }
         SendStore.enqueue(getApplicationContext(), pending);
         SendQueueService.start(getApplicationContext());
         sending.set(false);
         lastSignature = "";
         updateSendEnabled();
         renderHistory(mergedMessages(), hasOlder(), false, false);
-        Toast.makeText(this, "已加入发送队列，退出本页也会继续发送", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, att == null
+                ? "已加入发送队列，退出本页也会继续发送"
+                : "已加入发送队列，附件会随消息一起上传", Toast.LENGTH_SHORT).show();
+    }
+
+    /* ---------------- 手机选文件 / 相册上传 ---------------- */
+
+    private void showAttachPicker() {
+        if (!"dsh".equals(source)) {
+            Toast.makeText(this, "目前只支持给 DSH 会话上传附件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] items = {"从相册选择图片", "选择文件"};
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("添加附件")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) pickImage();
+                    else pickFile();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void pickImage() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+            intent.setType("image/*");
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(Intent.createChooser(intent, "选择图片"), REQ_PICK_IMAGE);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开相册：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void pickFile() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.setType("*/*");
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(Intent.createChooser(intent, "选择文件"), REQ_PICK_FILE);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开文件选择器：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PICK_IMAGE && requestCode != REQ_PICK_FILE) return;
+        if (resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null) {
+            Toast.makeText(this, "没有选中文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        importPickedUri(uri);
+    }
+
+    private String sanitizeAttachmentName(String raw, String fallback) {
+        String name = raw == null ? "" : raw;
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) name = name.substring(slash + 1);
+        name = name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+        if (name.isEmpty()) name = fallback;
+        if (name.length() > 110) {
+            int dot = name.lastIndexOf('.');
+            String ext = dot > 0 ? name.substring(dot) : "";
+            name = name.substring(0, Math.max(1, 100 - ext.length())) + ext;
+        }
+        return name;
+    }
+
+    private String guessMimeFromName(String name) {
+        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".webp")) return "image/webp";
+        if (n.endsWith(".gif")) return "image/gif";
+        return "";
+    }
+
+    private void importPickedUri(final Uri uri) {
+        new Thread(() -> {
+            String displayName = "";
+            long declared = -1;
+            try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    int si = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (ni >= 0) displayName = c.getString(ni) == null ? "" : c.getString(ni);
+                    if (si >= 0 && !c.isNull(si)) declared = c.getLong(si);
+                }
+            } catch (Exception ignored) { }
+            String mime = "";
+            try {
+                mime = getContentResolver().getType(uri);
+            } catch (Exception ignored) { }
+            if (mime == null) mime = "";
+            mime = mime.toLowerCase(Locale.ROOT);
+            if (mime.isEmpty()) {
+                String guessed = guessMimeFromName(displayName);
+                if (!guessed.isEmpty()) mime = guessed;
+            }
+            String kind = ("image/png".equals(mime) || "image/jpeg".equals(mime) || "image/webp".equals(mime) || "image/gif".equals(mime)) ? "image" : "file";
+            String safeName = sanitizeAttachmentName(displayName, kind.equals("image") ? "photo" : "file");
+            long limit = kind.equals("image") ? IMAGE_MAX_BYTES : MAX_ATTACHMENT_BYTES;
+            if (declared > limit) {
+                final String msg = "附件过大：" + formatFileSize(declared) + "，" + (kind.equals("image") ? "图片上限 50 MB" : "文件上限 100 MB");
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                });
+                return;
+            }
+            File out = null;
+            long copied = 0;
+            try {
+                File dir = new File(getFilesDir(), "outbox");
+                if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建附件缓存目录");
+                out = new File(dir, UUID.randomUUID() + "_" + safeName);
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     FileOutputStream fos = new FileOutputStream(out)) {
+                    if (in == null) throw new Exception("无法读取所选文件");
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        copied += n;
+                        if (copied > limit) throw new Exception("附件过大，超过上限");
+                        fos.write(buf, 0, n);
+                    }
+                }
+                if (copied <= 0) throw new Exception("所选文件为空");
+                final PendingAttachment picked = new PendingAttachment();
+                picked.path = out.getAbsolutePath();
+                picked.name = safeName;
+                picked.mime = mime;
+                picked.kind = kind;
+                picked.bytes = copied;
+                final String kindLabel = kind.equals("image") ? "图片" : "文件";
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        deleteOutboxFile(picked.path);
+                        return;
+                    }
+                    if (pendingAttachment != null) deleteOutboxFile(pendingAttachment.path);
+                    pendingAttachment = picked;
+                    updateAttachmentUi();
+                    Toast.makeText(this, "已添加" + kindLabel + "：" + safeName + " · " + formatFileSize(picked.bytes), Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception e) {
+                if (out != null) {
+                    try { out.delete(); } catch (Exception ignored) { }
+                }
+                final String msg = e.getMessage() == null || e.getMessage().isEmpty() ? e.getClass().getSimpleName() : e.getMessage();
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) Toast.makeText(this, "添加附件失败：" + msg, Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "dsh-pick-attachment").start();
+    }
+
+    private void updateAttachmentUi() {
+        if (attachmentBar == null || attachmentChip == null) return;
+        if (pendingAttachment == null) {
+            attachmentBar.setVisibility(View.GONE);
+            return;
+        }
+        String kind = "image".equals(pendingAttachment.kind) ? "🖼 " : "📎 ";
+        attachmentChip.setText(kind + pendingAttachment.name + " · " + formatFileSize(pendingAttachment.bytes) + " · 将随消息上传");
+        attachmentBar.setVisibility(View.VISIBLE);
+    }
+
+    private void clearPendingAttachment() {
+        if (pendingAttachment != null) {
+            deleteOutboxFile(pendingAttachment.path);
+            pendingAttachment = null;
+        }
+        updateAttachmentUi();
+    }
+
+    private void deleteOutboxFile(String path) {
+        if (path == null || path.isEmpty()) return;
+        try {
+            File outbox = new File(getFilesDir(), "outbox").getCanonicalFile();
+            File target = new File(path).getCanonicalFile();
+            if (target.getPath().startsWith(outbox.getPath() + File.separator) && target.isFile()) target.delete();
+        } catch (Exception ignored) { }
     }
 
     /* ---------------- 文件下载通道 ---------------- */
@@ -780,30 +1161,10 @@ public class SessionDetailActivity extends AppCompatActivity {
             }
             return;
         }
-        downloadPath(u);
+        preflightAndDownload(null, u, null);
     }
 
-    private void downloadAttachment(DshApi.FileRef f) {
-        if (f == null || TextUtils.isEmpty(f.attachmentId)) return;
-        String base = activeBase();
-        if (base.isEmpty()) {
-            Toast.makeText(this, "未配置电脑地址", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        try {
-            String url = DshApi.fileDownloadUrl(base, source, sessionId, f.attachmentId, null);
-            startDownload(url, TextUtils.isEmpty(f.name) ? "attachment" : f.name);
-        } catch (Exception e) {
-            Toast.makeText(this, "下载地址生成失败", Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private void downloadPath(String raw) {
-        String base = activeBase();
-        if (base.isEmpty()) {
-            Toast.makeText(this, "未配置电脑地址", Toast.LENGTH_SHORT).show();
-            return;
-        }
+    private String fileNameFromRaw(String raw) {
         String name = raw;
         int q = name.indexOf('?');
         if (q >= 0) name = name.substring(0, q);
@@ -815,24 +1176,102 @@ public class SessionDetailActivity extends AppCompatActivity {
         name = name.replace('\\', '/');
         int slash = name.lastIndexOf('/');
         if (slash >= 0) name = name.substring(slash + 1);
-        if (name.isEmpty()) name = "download";
-        try {
-            String url = DshApi.fileDownloadUrl(base, source, sessionId, null, raw);
-            startDownload(url, name);
-        } catch (Exception e) {
-            Toast.makeText(this, "下载地址生成失败", Toast.LENGTH_SHORT).show();
-        }
+        return name.isEmpty() ? "download" : name;
     }
 
-    private void startDownload(String url, String name) {
+    private void showDownloadBox(String text, boolean cancellable) {
+        if (downloadBox == null) return;
+        downloadBox.setVisibility(View.VISIBLE);
+        downloadLabel.setText(text);
+        downloadCancel.setVisibility(cancellable ? View.VISIBLE : View.GONE);
+    }
+
+    private void hideDownloadBox() {
+        if (downloadBox != null) downloadBox.setVisibility(View.GONE);
+    }
+
+    /**
+     * 点击文件/图片/本地链接：先向电脑端预检（文件大小 + 本会话白名单），
+     * 明确显示「允许下载」或「不允许下载」，用户确认后才开始下载。
+     */
+    private void preflightAndDownload(final String attachmentId, final String path, final String fallbackName) {
+        if (activeDownloadId > 0) {
+            Toast.makeText(this, "当前有下载任务进行中，请等待完成或先取消", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<String> servers = prefs.serverList();
+        final String token = prefs.token();
+        if (servers == null || servers.isEmpty()) {
+            Toast.makeText(this, "未配置电脑地址", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showDownloadBox("正在校验文件大小与下载许可…", false);
+        new Thread(() -> {
+            DshApi.FileInfo info = DshApi.fetchFileInfo(servers, token, source, sessionId, attachmentId, path);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (!info.ok) {
+                    hideDownloadBox();
+                    new MaterialAlertDialogBuilder(SessionDetailActivity.this)
+                            .setTitle("无法校验下载")
+                            .setMessage("没有开始下载：" + (TextUtils.isEmpty(info.error) ? "电脑端没有返回校验结果" : info.error))
+                            .setPositiveButton("知道了", null)
+                            .show();
+                    return;
+                }
+                if (!info.allowed) {
+                    hideDownloadBox();
+                    String reason = TextUtils.isEmpty(info.error) ? "该文件不在本会话对话中" : info.error;
+                    String code = TextUtils.isEmpty(info.code) ? "" : "\n校验码：" + info.code;
+                    new MaterialAlertDialogBuilder(SessionDetailActivity.this)
+                            .setTitle("不允许下载")
+                            .setMessage("文件：" + (TextUtils.isEmpty(info.name) ? (fallbackName == null ? "未知" : fallbackName) : info.name)
+                                    + "\n状态：未通过本会话白名单校验"
+                                    + "\n原因：" + reason + code
+                                    + "\n\n只有本会话对话中真实引用过的附件或文件才允许下载。")
+                            .setPositiveButton("知道了", null)
+                            .show();
+                    return;
+                }
+                hideDownloadBox();
+                String name = !TextUtils.isEmpty(info.name) ? info.name
+                        : (!TextUtils.isEmpty(fallbackName) ? fallbackName
+                        : (path != null ? fileNameFromRaw(path) : "download"));
+                final String finalName = name;
+                final long bytes = Math.max(0, info.bytes);
+                String check = TextUtils.isEmpty(info.check) ? "已通过本会话白名单校验" : info.check;
+                StringBuilder msg = new StringBuilder();
+                msg.append("文件名：").append(finalName).append('\n');
+                msg.append("大小：").append(formatFileSize(bytes)).append('\n');
+                msg.append("下载前校验：允许下载（").append(check).append("）");
+                if ("image".equals(info.kind)) msg.append("\n类型：图片");
+                new MaterialAlertDialogBuilder(SessionDetailActivity.this)
+                        .setTitle("确认下载")
+                        .setMessage(msg.toString())
+                        .setPositiveButton("下载", (d, w) -> {
+                            try {
+                                String url = DshApi.fileDownloadUrl(activeBase(), source, sessionId, attachmentId, path);
+                                startDownload(url, finalName, bytes);
+                            } catch (Exception e) {
+                                Toast.makeText(SessionDetailActivity.this, "下载地址生成失败", Toast.LENGTH_SHORT).show();
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+        }, "dsh-file-info").start();
+    }
+
+    private void startDownload(String url, String name, long totalBytes) {
         if (android.os.Build.VERSION.SDK_INT < 29
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             pendingDownloadUrl = url;
             pendingDownloadName = name;
+            pendingDownloadBytes = totalBytes;
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_DOWNLOAD);
             return;
         }
-        performDownload(url, name);
+        performDownload(url, name, totalBytes);
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
@@ -840,16 +1279,18 @@ public class SessionDetailActivity extends AppCompatActivity {
         if (requestCode != REQ_STORAGE_DOWNLOAD) return;
         String url = pendingDownloadUrl;
         String name = pendingDownloadName;
+        long totalBytes = pendingDownloadBytes;
         pendingDownloadUrl = null;
         pendingDownloadName = null;
+        pendingDownloadBytes = 0;
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED && url != null) {
-            performDownload(url, name == null ? "download" : name);
+            performDownload(url, name == null ? "download" : name, totalBytes);
         } else {
             Toast.makeText(this, "需要存储权限才能保存文件", Toast.LENGTH_SHORT).show();
         }
     }
 
-    private void performDownload(String url, String name) {
+    private void performDownload(String url, String name, long totalBytes) {
         try {
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             if (dm == null) {
@@ -876,10 +1317,160 @@ public class SessionDetailActivity extends AppCompatActivity {
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
             request.setMimeType("application/octet-stream");
             request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, dest);
-            dm.enqueue(request);
+            long id = dm.enqueue(request);
+            if (id <= 0) throw new Exception("系统下载服务拒绝了下载请求");
+            activeDownloadId = id;
+            downloadTotalBytes = Math.max(0, totalBytes);
+            downloadLastBytes = 0;
+            downloadLastAt = SystemClock.elapsedRealtime();
+            downloadSpeed = 0;
+            downloadFileName = safe;
+            downloadDest = dest;
+            downloadStartedAt = SystemClock.elapsedRealtime();
+            downloadDone = false;
+            handler.removeCallbacks(downloadTick);
+            showDownloadBox("已开始下载：" + safe, true);
+            handler.postDelayed(downloadTick, 300);
             Toast.makeText(this, "开始下载：" + safe, Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Toast.makeText(this, "下载失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private String downloadDest = "";
+
+    private String formatSpeed(double bytesPerSec) {
+        if (bytesPerSec < 0) bytesPerSec = 0;
+        if (bytesPerSec < 1024) return String.format(Locale.getDefault(), "%.0f B/s", bytesPerSec);
+        double kb = bytesPerSec / 1024.0;
+        if (kb < 1024) return String.format(Locale.getDefault(), "%.1f KB/s", kb);
+        return String.format(Locale.getDefault(), "%.2f MB/s", kb / 1024.0);
+    }
+
+    private String formatDuration(long ms) {
+        if (ms < 60_000) return String.format(Locale.getDefault(), "%.1f 秒", ms / 1000.0);
+        long sec = Math.round(ms / 1000.0);
+        return (sec / 60) + " 分 " + (sec % 60) + " 秒";
+    }
+
+    private String downloadFailureReason(int reason) {
+        switch (reason) {
+            case DownloadManager.ERROR_INSUFFICIENT_SPACE: return "存储空间不足";
+            case DownloadManager.ERROR_DEVICE_NOT_FOUND: return "存储设备不可用";
+            case DownloadManager.ERROR_FILE_ALREADY_EXISTS: return "目标文件已存在";
+            case DownloadManager.ERROR_FILE_ERROR: return "写入文件失败";
+            case DownloadManager.ERROR_HTTP_DATA_ERROR: return "网络传输中断";
+            case DownloadManager.ERROR_UNHANDLED_HTTP_CODE: return "电脑端返回了未处理的 HTTP 状态";
+            case DownloadManager.ERROR_HTTP_CODE: return "电脑端返回 HTTP 错误";
+            case DownloadManager.ERROR_TOO_MANY_REDIRECTS: return "重定向过多";
+            case DownloadManager.ERROR_CANNOT_RESUME: return "无法继续下载";
+            default: return "未知错误（" + reason + "）";
+        }
+    }
+
+    private void cancelActiveDownload() {
+        if (activeDownloadId <= 0) return;
+        final long id = activeDownloadId;
+        try {
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm != null) dm.remove(id);
+        } catch (Exception ignored) { }
+        activeDownloadId = -1;
+        downloadDone = true;
+        handler.removeCallbacks(downloadTick);
+        if (downloadCancel != null) downloadCancel.setVisibility(View.GONE);
+        downloadLabel.setText("已取消下载：" + downloadFileName);
+        handler.postDelayed(() -> {
+            if (activeDownloadId <= 0 && downloadDone) hideDownloadBox();
+        }, 2500);
+    }
+
+    private void pollDownload() {
+        if (activeDownloadId <= 0) return;
+        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+        if (dm == null) {
+            activeDownloadId = -1;
+            hideDownloadBox();
+            return;
+        }
+        int status = -1;
+        long bytes = 0;
+        long total = downloadTotalBytes;
+        int reason = 0;
+        Cursor cursor = null;
+        try {
+            cursor = dm.query(new DownloadManager.Query().setFilterById(activeDownloadId));
+            if (cursor != null && cursor.moveToFirst()) {
+                int statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                int bytesIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+                int totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                int reasonIdx = cursor.getColumnIndex(DownloadManager.COLUMN_REASON);
+                if (statusIdx >= 0) status = cursor.getInt(statusIdx);
+                if (bytesIdx >= 0) bytes = cursor.getLong(bytesIdx);
+                if (totalIdx >= 0) {
+                    long t = cursor.getLong(totalIdx);
+                    if (t > 0) total = t;
+                }
+                if (reasonIdx >= 0) reason = cursor.getInt(reasonIdx);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) try { cursor.close(); } catch (Exception ignored) { }
+        }
+        if (total > 0) downloadTotalBytes = total;
+        long now = SystemClock.elapsedRealtime();
+        if (status == DownloadManager.STATUS_RUNNING) {
+            long dt = now - downloadLastAt;
+            if (downloadLastAt > 0 && dt >= 150) {
+                long delta = bytes - downloadLastBytes;
+                if (delta > 0) {
+                    double inst = delta * 1000.0 / dt;
+                    downloadSpeed = downloadSpeed <= 0 ? inst : (downloadSpeed * 0.55 + inst * 0.45);
+                }
+                downloadLastBytes = bytes;
+                downloadLastAt = now;
+            }
+            int pct = total > 0 ? (int) Math.min(100, Math.max(0, bytes * 100 / total)) : -1;
+            StringBuilder sb = new StringBuilder("下载中");
+            if (pct >= 0) sb.append(" ").append(pct).append("%");
+            sb.append(" · ").append(formatFileSize(bytes));
+            if (total > 0) sb.append(" / ").append(formatFileSize(total));
+            if (downloadSpeed > 0) sb.append(" · ").append(formatSpeed(downloadSpeed));
+            else sb.append(" · 速度计算中…");
+            downloadLabel.setText(sb.toString());
+            handler.postDelayed(downloadTick, 400);
+        } else if (status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_PAUSED) {
+            downloadLabel.setText(status == DownloadManager.STATUS_PENDING
+                    ? "等待开始下载… " + formatFileSize(bytes) + " / " + formatFileSize(total)
+                    : "下载已暂停，等待网络恢复…");
+            handler.postDelayed(downloadTick, 500);
+        } else if (status == DownloadManager.STATUS_SUCCESSFUL) {
+            long elapsed = Math.max(1, now - downloadStartedAt);
+            double avg = total > 0 ? total * 1000.0 / elapsed : 0;
+            String dest = downloadDest == null || downloadDest.isEmpty() ? downloadFileName : downloadDest;
+            String text = "下载完成：Downloads/" + dest
+                    + " · " + formatFileSize(total > 0 ? total : bytes)
+                    + " · 用时 " + formatDuration(elapsed)
+                    + (avg > 0 ? " · 平均 " + formatSpeed(avg) : "");
+            downloadLabel.setText(text);
+            downloadCancel.setVisibility(View.GONE);
+            activeDownloadId = -1;
+            downloadDone = true;
+            Toast.makeText(this, "下载完成：" + downloadFileName, Toast.LENGTH_SHORT).show();
+            handler.postDelayed(() -> {
+                if (activeDownloadId <= 0 && downloadDone) hideDownloadBox();
+            }, 8000);
+        } else if (status == DownloadManager.STATUS_FAILED) {
+            downloadLabel.setText("下载失败：" + downloadFailureReason(reason) + "（" + downloadFileName + "）");
+            downloadCancel.setVisibility(View.GONE);
+            activeDownloadId = -1;
+            downloadDone = true;
+            Toast.makeText(this, "下载失败：" + downloadFailureReason(reason), Toast.LENGTH_LONG).show();
+            handler.postDelayed(() -> {
+                if (activeDownloadId <= 0 && downloadDone) hideDownloadBox();
+            }, 8000);
+        } else {
+            handler.postDelayed(downloadTick, 500);
         }
     }
 

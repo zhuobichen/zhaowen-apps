@@ -25,6 +25,11 @@ public class SendStore {
         public String sessionId = "";
         public String text = "";
         public long at;
+        public String attachmentPath = "";
+        public String attachmentName = "";
+        public String attachmentMime = "";
+        public String attachmentKind = "";
+        public long attachmentBytes;
     }
 
     public static class Outcome {
@@ -36,6 +41,11 @@ public class SendStore {
         public String error = "";
         public String messageId = "";
         public long at;
+        public String attachmentPath = "";
+        public String attachmentName = "";
+        public String attachmentMime = "";
+        public String attachmentKind = "";
+        public long attachmentBytes;
     }
 
     private static SharedPreferences sp(Context ctx) {
@@ -56,6 +66,11 @@ public class SendStore {
                 p.sessionId = o.optString("sessionId", "");
                 p.text = o.optString("text", "");
                 p.at = o.optLong("at", 0);
+                p.attachmentPath = o.optString("attachmentPath", "");
+                p.attachmentName = o.optString("attachmentName", "");
+                p.attachmentMime = o.optString("attachmentMime", "");
+                p.attachmentKind = o.optString("attachmentKind", "");
+                p.attachmentBytes = o.optLong("attachmentBytes", 0);
                 if (!p.requestId.isEmpty()) out.add(p);
             }
         } catch (Exception ignored) { }
@@ -72,6 +87,11 @@ public class SendStore {
                 o.put("sessionId", p.sessionId);
                 o.put("text", p.text);
                 o.put("at", p.at);
+                o.put("attachmentPath", p.attachmentPath);
+                o.put("attachmentName", p.attachmentName);
+                o.put("attachmentMime", p.attachmentMime);
+                o.put("attachmentKind", p.attachmentKind);
+                o.put("attachmentBytes", p.attachmentBytes);
                 arr.put(o);
             } catch (Exception ignored) { }
         }
@@ -110,6 +130,11 @@ public class SendStore {
                 x.error = o.optString("error", "");
                 x.messageId = o.optString("messageId", "");
                 x.at = o.optLong("at", 0);
+                x.attachmentPath = o.optString("attachmentPath", "");
+                x.attachmentName = o.optString("attachmentName", "");
+                x.attachmentMime = o.optString("attachmentMime", "");
+                x.attachmentKind = o.optString("attachmentKind", "");
+                x.attachmentBytes = o.optLong("attachmentBytes", 0);
                 if (!x.requestId.isEmpty()) out.add(x);
             }
         } catch (Exception ignored) { }
@@ -134,6 +159,11 @@ public class SendStore {
                 j.put("error", o.error);
                 j.put("messageId", o.messageId);
                 j.put("at", o.at);
+                j.put("attachmentPath", o.attachmentPath);
+                j.put("attachmentName", o.attachmentName);
+                j.put("attachmentMime", o.attachmentMime);
+                j.put("attachmentKind", o.attachmentKind);
+                j.put("attachmentBytes", o.attachmentBytes);
                 arr.put(j);
             } catch (Exception ignored) { }
         }
@@ -156,6 +186,11 @@ public class SendStore {
                 j.put("error", o.error);
                 j.put("messageId", o.messageId);
                 j.put("at", o.at);
+                j.put("attachmentPath", o.attachmentPath);
+                j.put("attachmentName", o.attachmentName);
+                j.put("attachmentMime", o.attachmentMime);
+                j.put("attachmentKind", o.attachmentKind);
+                j.put("attachmentBytes", o.attachmentBytes);
                 arr.put(j);
             } catch (Exception ignored) { }
         }

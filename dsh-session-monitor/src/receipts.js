@@ -50,14 +50,14 @@ export class ReceiptStore {
     return this.items.get(this.keyOf(params)) || null
   }
 
-  create({ deviceId, source, sessionId, requestId, text }) {
+  create({ deviceId, source, sessionId, requestId, text, textHash }) {
     const receipt = {
       key: this.keyOf({ deviceId, source, sessionId, requestId }),
       deviceId: deviceId || 'local',
       source,
       sessionId,
       requestId,
-      textHash: sha256(String(text || '').trim()),
+      textHash: typeof textHash === 'string' && textHash ? textHash : sha256(String(text || '').trim()),
       state: 'pending',
       messageId: null,
       via: null,

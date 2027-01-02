@@ -4,8 +4,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -68,13 +71,26 @@ public class DshApi {
         public String localRequestId = "";
         public String localState = "";
         public String localError = "";
+        public String localAttachmentName = "";
+        public long localAttachmentBytes;
+        public String localAttachmentKind = "";
         public final List<FileRef> files = new ArrayList<>();
+        public final List<ImageRef> images = new ArrayList<>();
     }
 
     public static class FileRef {
         public String attachmentId = "";
         public String name = "";
         public long bytes;
+    }
+
+    public static class ImageRef {
+        public String attachmentId = "";
+        public String name = "";
+        public long bytes;
+        public int width;
+        public int height;
+        public String mediaType = "";
     }
 
     public static class ModelEffort {
@@ -168,6 +184,17 @@ public class DshApi {
         public String requestId = "";
         public String messageId = "";
         public String via = "";
+    }
+
+    public static class FileInfo {
+        public boolean ok;
+        public boolean allowed;
+        public String code = "";
+        public String error = "";
+        public String name = "";
+        public String check = "";
+        public String kind = "";
+        public long bytes;
     }
 
     public static class PairInfo {
@@ -415,7 +442,7 @@ public class DshApi {
                         JSONObject o = arr.getJSONObject(i);
                         HistoryMessage m = parseHistoryMessage(o);
                         m.pending = false;
-                        if ((!m.text.isEmpty() || !m.files.isEmpty()) && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
+                        if ((!m.text.isEmpty() || !m.files.isEmpty() || !m.images.isEmpty()) && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
                     }
                 }
                 JSONArray pendingArr = obj.optJSONArray("pending");
@@ -424,7 +451,7 @@ public class DshApi {
                         JSONObject o = pendingArr.getJSONObject(i);
                         HistoryMessage m = parseHistoryMessage(o);
                         m.pending = true;
-                        if ((!m.text.isEmpty() || !m.files.isEmpty()) && "user".equals(m.role)) result.pending.add(m);
+                        if ((!m.text.isEmpty() || !m.files.isEmpty() || !m.images.isEmpty()) && "user".equals(m.role)) result.pending.add(m);
                     }
                 }
                 JSONObject progressObj = obj.optJSONObject("progress");
@@ -461,6 +488,21 @@ public class DshApi {
                 ref.name = f.optString("name", "");
                 ref.bytes = f.optLong("bytes", 0);
                 if (!ref.attachmentId.isEmpty()) m.files.add(ref);
+            }
+        }
+        JSONArray images = o.optJSONArray("images");
+        if (images != null) {
+            for (int i = 0; i < images.length(); i++) {
+                JSONObject f = images.optJSONObject(i);
+                if (f == null) continue;
+                ImageRef ref = new ImageRef();
+                ref.attachmentId = f.optString("attachmentId", "");
+                ref.name = f.optString("name", "");
+                ref.bytes = f.optLong("bytes", 0);
+                ref.width = f.optInt("width", 0);
+                ref.height = f.optInt("height", 0);
+                ref.mediaType = f.optString("mediaType", "");
+                if (!ref.attachmentId.isEmpty()) m.images.add(ref);
             }
         }
         return m;
@@ -547,6 +589,184 @@ public class DshApi {
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /**
+     * 上传一个本地文件/图片并发送到当前 DSH 会话。
+     * 请求体 = "DSM1"(4) + 元数据长度(4, 大端) + 元数据 JSON + 原始文件字节；
+     * 以固定长度流式发送，不把大文件整体读进内存，也不把长文字放进 URL。
+     */
+    public static SendResult sendAttachment(String base, String token, String source, String sessionId, String text,
+                                            String filePath, String name, String mediaType, String kind, String clientRequestId) {
+        SendResult result = new SendResult();
+        result.requestId = clientRequestId == null ? "" : clientRequestId;
+        if (base == null || base.isEmpty()) {
+            result.error = "未配置电脑地址";
+            result.code = "NO_SERVER";
+            result.state = "failed";
+            return result;
+        }
+        File file = new File(filePath == null ? "" : filePath);
+        if (!file.isFile() || file.length() <= 0) {
+            result.error = "附件文件不存在或为空";
+            result.code = "ATTACHMENT_MISSING";
+            result.state = "failed";
+            return result;
+        }
+        HttpURLConnection c = null;
+        boolean requestMaybeSent = false;
+        try {
+            JSONObject meta = new JSONObject();
+            meta.put("source", source == null ? "dsh" : source);
+            meta.put("sessionId", sessionId == null ? "" : sessionId);
+            meta.put("kind", "image".equals(kind) ? "image" : "file");
+            meta.put("name", name == null ? "" : name);
+            meta.put("mediaType", mediaType == null ? "" : mediaType);
+            meta.put("text", text == null ? "" : text);
+            meta.put("clientRequestId", clientRequestId == null ? "" : clientRequestId);
+            byte[] metaBytes = meta.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] prefix = new byte[8 + metaBytes.length];
+            prefix[0] = 'D'; prefix[1] = 'S'; prefix[2] = 'M'; prefix[3] = '1';
+            prefix[4] = (byte) ((metaBytes.length >>> 24) & 0xff);
+            prefix[5] = (byte) ((metaBytes.length >>> 16) & 0xff);
+            prefix[6] = (byte) ((metaBytes.length >>> 8) & 0xff);
+            prefix[7] = (byte) (metaBytes.length & 0xff);
+            System.arraycopy(metaBytes, 0, prefix, 8, metaBytes.length);
+            long total = (long) prefix.length + file.length();
+            c = (HttpURLConnection) new URL(base + "/api/mobile/send-attachment").openConnection();
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(180000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Authorization", "Bearer " + token);
+            c.setRequestProperty("Content-Type", "application/octet-stream");
+            c.setFixedLengthStreamingMode(total);
+            try (OutputStream out = c.getOutputStream()) {
+                requestMaybeSent = true;
+                out.write(prefix);
+                try (FileInputStream in = new FileInputStream(file)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+            int code = c.getResponseCode();
+            InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            JSONObject obj = null;
+            try {
+                obj = new JSONObject(body);
+            } catch (Exception ignored) { }
+            if (obj != null) {
+                result.ok = obj.optBoolean("ok", false);
+                result.accepted = obj.optBoolean("accepted", false);
+                result.error = obj.optString("error", "");
+                result.code = obj.optString("code", "");
+                result.state = obj.optString("state", "");
+                result.messageId = obj.optString("messageId", "");
+                result.via = obj.optString("via", "");
+                String rid = obj.optString("requestId", "");
+                if (!rid.isEmpty()) result.requestId = rid;
+                if (result.ok) return result;
+                if (result.state.isEmpty()) result.state = "failed";
+                return result;
+            }
+            result.ok = false;
+            if (code >= 400 && code < 500) {
+                result.error = "上传发送失败（HTTP " + code + "）";
+                result.code = "HTTP_" + code;
+                result.state = "failed";
+            } else {
+                result.error = "电脑端返回异常（HTTP " + code + "），投递结果未知（未自动重发）";
+                result.code = "UNKNOWN_DELIVERY";
+                result.state = "unknown";
+            }
+            return result;
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            result.ok = false;
+            String detail = msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg;
+            if (requestMaybeSent) {
+                result.error = "上传中断（" + detail + "），投递结果未知（未自动重发）";
+                result.code = "UNKNOWN_DELIVERY";
+                result.state = "unknown";
+            } else {
+                result.error = "连接不上电脑（" + detail + "），附件未发送";
+                result.code = "SEND_UNREACHABLE";
+                result.state = "failed";
+            }
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 下载前向电脑端确认：文件大小、名称，以及是否通过本会话白名单校验。 */
+    public static FileInfo fetchFileInfo(List<String> servers, String token, String source, String sessionId,
+                                         String attachmentId, String path) {
+        FileInfo result = new FileInfo();
+        if (servers == null || servers.isEmpty()) {
+            result.error = "未配置电脑地址";
+            result.code = "NO_SERVER";
+            return result;
+        }
+        String lastError = "连不上电脑";
+        for (String base : servers) {
+            HttpURLConnection c = null;
+            boolean gotResponse = false;
+            try {
+                String q = "/api/mobile/file-info?source=" + URLEncoder.encode(source == null ? "dsh" : source, "UTF-8")
+                        + "&sessionId=" + URLEncoder.encode(sessionId == null ? "" : sessionId, "UTF-8");
+                if (attachmentId != null && !attachmentId.isEmpty()) {
+                    q += "&attachmentId=" + URLEncoder.encode(attachmentId, "UTF-8");
+                } else {
+                    q += "&path=" + URLEncoder.encode(path == null ? "" : path, "UTF-8");
+                }
+                c = (HttpURLConnection) new URL(base + q).openConnection();
+                c.setConnectTimeout(3500);
+                c.setReadTimeout(8000);
+                c.setRequestMethod("GET");
+                c.setRequestProperty("Authorization", "Bearer " + token);
+                int code = c.getResponseCode();
+                InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                String body = stream == null ? "" : readAll(stream);
+                gotResponse = true;
+                if (code == 401) {
+                    lastError = "未配对或凭据已失效（HTTP 401）";
+                    continue;
+                }
+                JSONObject obj = null;
+                try {
+                    obj = new JSONObject(body);
+                } catch (Exception ignored) { }
+                if (obj == null) {
+                    lastError = "HTTP " + code + " · " + base;
+                    continue;
+                }
+                result.ok = code == 200 && obj.optBoolean("ok", false);
+                result.allowed = obj.optBoolean("allowed", false);
+                result.code = obj.optString("code", "");
+                result.error = obj.optString("error", "");
+                result.name = obj.optString("name", "");
+                result.check = obj.optString("check", "");
+                result.kind = obj.optString("kind", "");
+                result.bytes = obj.optLong("bytes", 0);
+                if (result.ok && result.allowed) return result;
+                if (result.ok && !result.allowed) return result;
+                lastError = result.error.isEmpty() ? ("HTTP " + code + " · " + base) : result.error;
+                if (gotResponse && code >= 400 && code < 500) return result;
+            } catch (Exception e) {
+                String msg = e.getMessage();
+                lastError = msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        result.ok = false;
+        result.allowed = false;
+        result.error = lastError;
+        return result;
     }
 
     /** 读取回执状态（按客户端请求编号幂等查询）。 */

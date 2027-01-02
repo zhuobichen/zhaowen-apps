@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { Readable } from 'node:stream'
 
 export const MAX_MESSAGE_CHARS = 16000
 
@@ -157,6 +158,76 @@ export async function sendDshViaBridge({ appDataDir, dshHome, env = process.env,
       // A stale app-data file may outlive a bridge restart; try the next
       // discovery file. A timeout is treated as unknown delivery and is not
       // retried against another endpoint (avoid duplicates).
+      if (code === 'BRIDGE_TIMEOUT') return lastUnreachable
+    }
+  }
+  return lastUnreachable || { ok: false, code: 'BRIDGE_UNAVAILABLE', error: '未发现 DSH 本地桥插件' }
+}
+
+/**
+ * Upload one file/image to the DSH bridge and prompt the target session in a
+ * single request. The raw bytes are streamed (no base64, no full in-memory copy).
+ * `openStream` must return a fresh readable each time because a stale bridge
+ * discovery file may require trying the next candidate.
+ */
+export async function sendDshAttachmentViaBridge({
+  appDataDir,
+  dshHome,
+  env = process.env,
+  sessionId,
+  text = '',
+  requestId,
+  kind = 'file',
+  name = '',
+  mediaType = '',
+  contentLength,
+  openStream,
+} = {}) {
+  const files = []
+  if (env.DSH_MONITOR_BRIDGE_FILE) files.push(env.DSH_MONITOR_BRIDGE_FILE)
+  if (appDataDir) files.push(path.join(appDataDir, 'dsh-bridge.json'))
+  if (dshHome) files.push(path.join(dshHome, 'monitor-bridge.json'))
+  let lastUnreachable = null
+  for (const file of files) {
+    const info = readJson(file)
+    if (!info || !Number.isInteger(info.port) || !info.token) continue
+    const params = new URLSearchParams({
+      sessionId: sessionId || '',
+      requestId: requestId || '',
+      kind: kind === 'image' ? 'image' : 'file',
+      name: name || '',
+      ...(text ? { text } : {}),
+      ...(mediaType ? { mediaType } : {}),
+    })
+    let stream
+    try {
+      stream = openStream()
+      const web = typeof stream?.pipe === 'function' ? Readable.toWeb(stream) : stream
+      const res = await fetch(`http://127.0.0.1:${info.port}/send-attachment?${params.toString()}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${info.token}`,
+          'content-type': 'application/octet-stream',
+          'content-length': String(contentLength),
+        },
+        body: web,
+        duplex: 'half',
+        signal: AbortSignal.timeout(180000),
+      })
+      let data = null
+      try { data = await res.json() } catch { /* non-json */ }
+      if (!res.ok || !data || data.ok !== true) {
+        return {
+          ok: false,
+          code: data?.code || `BRIDGE_HTTP_${res.status}`,
+          error: data?.error || `DSH 桥返回 HTTP ${res.status}`,
+        }
+      }
+      return { ok: true, accepted: true, via: 'dsh-bridge', messageId: data.messageId || requestId || null, attachment: data.attachment || null }
+    } catch (error) {
+      try { stream?.destroy?.() } catch { /* ignore */ }
+      const code = error && error.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
+      lastUnreachable = { ok: false, code, error: `DSH 桥不可用：${error && error.message ? error.message : String(error)}` }
       if (code === 'BRIDGE_TIMEOUT') return lastUnreachable
     }
   }

@@ -105,19 +105,31 @@ public class SendQueueService extends Service {
             String base = activeBase(prefs);
             String token = prefs.token();
             for (SendStore.Pending p : queue) {
-                DshApi.SendResult result = DshApi.send(base, token, p.source, p.sessionId, p.text, p.requestId);
+                DshApi.SendResult result;
+                if (p.attachmentPath != null && !p.attachmentPath.isEmpty()) {
+                    result = DshApi.sendAttachment(base, token, p.source, p.sessionId, p.text,
+                            p.attachmentPath, p.attachmentName, p.attachmentMime, p.attachmentKind, p.requestId);
+                } else {
+                    result = DshApi.send(base, token, p.source, p.sessionId, p.text, p.requestId);
+                }
                 if (result.ok) {
                     SendStore.removePending(this, p.requestId);
+                    deleteAttachment(p.attachmentPath);
                     SendStore.Outcome o = new SendStore.Outcome();
                     o.requestId = p.requestId;
                     o.source = p.source;
                     o.sessionId = p.sessionId;
                     o.text = p.text;
+                    o.attachmentPath = p.attachmentPath;
+                    o.attachmentName = p.attachmentName;
+                    o.attachmentMime = p.attachmentMime;
+                    o.attachmentKind = p.attachmentKind;
+                    o.attachmentBytes = p.attachmentBytes;
                     o.state = result.state == null || result.state.isEmpty() ? "queued" : result.state;
                     o.messageId = result.messageId == null ? "" : result.messageId;
                     o.at = System.currentTimeMillis();
                     SendStore.putOutcome(this, o);
-                } else if ("SEND_UNREACHABLE".equals(result.code) || "NO_SERVER".equals(result.code)) {
+                } else if ("SEND_UNREACHABLE".equals(result.code) || "NO_SERVER".equals(result.code) || "REQUEST_IN_PROGRESS".equals(result.code)) {
                     retryable = true;
                 } else {
                     SendStore.removePending(this, p.requestId);
@@ -126,6 +138,11 @@ public class SendQueueService extends Service {
                     o.source = p.source;
                     o.sessionId = p.sessionId;
                     o.text = p.text;
+                    o.attachmentPath = p.attachmentPath;
+                    o.attachmentName = p.attachmentName;
+                    o.attachmentMime = p.attachmentMime;
+                    o.attachmentKind = p.attachmentKind;
+                    o.attachmentBytes = p.attachmentBytes;
                     o.state = "unknown".equals(result.state) ? "unknown" : "failed";
                     o.error = result.error == null ? "" : result.error;
                     o.at = System.currentTimeMillis();
@@ -152,6 +169,14 @@ public class SendQueueService extends Service {
         } finally {
             processing.set(false);
         }
+    }
+
+    private void deleteAttachment(String path) {
+        if (path == null || path.isEmpty()) return;
+        try {
+            java.io.File f = new java.io.File(path);
+            if (f.isFile()) f.delete();
+        } catch (Exception ignored) { }
     }
 
     private void stopSafely() {

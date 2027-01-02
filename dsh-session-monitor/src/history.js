@@ -364,6 +364,30 @@ export function dshFilesFromBlocks(blocks) {
   return out
 }
 
+/** Durable image attachment metadata (stored under attachments/v1/objects). */
+export function dshImagesFromBlocks(blocks) {
+  if (!Array.isArray(blocks)) return []
+  const out = []
+  const seen = new Set()
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object' || block.type !== 'image') continue
+    const attachment = block.attachment && typeof block.attachment === 'object' ? block.attachment : null
+    if (!attachment) continue
+    const id = typeof attachment.attachmentId === 'string' ? attachment.attachmentId : ''
+    if (!/^sha256:[0-9a-f]{64}$/i.test(id) || seen.has(id)) continue
+    const name = typeof attachment.name === 'string' && attachment.name.trim()
+      ? attachment.name.split(/[\\/]/).pop().trim()
+      : `image-${id.slice(7, 15)}`
+    const bytes = Number.isFinite(attachment.bytes) ? Math.max(0, attachment.bytes) : 0
+    const width = Number.isFinite(attachment.width) ? Math.max(0, attachment.width) : 0
+    const height = Number.isFinite(attachment.height) ? Math.max(0, attachment.height) : 0
+    const mediaType = typeof attachment.mediaType === 'string' ? attachment.mediaType : ''
+    seen.add(id)
+    out.push({ attachmentId: id.toLowerCase(), name, bytes, width, height, mediaType, kind: 'image' })
+  }
+  return out
+}
+
 /**
  * Extract a dialog message from a DSH event; null for everything except
  * ordinary user text and final assistant text.
@@ -381,11 +405,13 @@ export function dshDialogFromEvent(ev) {
     const blocks = data.content ?? data.message?.content
     const text = dshTextFromBlocks(blocks)
     const files = dshFilesFromBlocks(blocks)
-    if (!text && files.length === 0) return null
+    const images = dshImagesFromBlocks(blocks)
+    if (!text && files.length === 0 && images.length === 0) return null
     return {
       role: 'user',
       text: text.slice(0, MAX_MESSAGE_CHARS),
       ...(files.length ? { files } : {}),
+      ...(images.length ? { images } : {}),
       at,
       seq: Number.isFinite(ev.seq) ? ev.seq : null,
       id: `dsh:${ev.seq ?? ''}`,
@@ -399,12 +425,14 @@ export function dshDialogFromEvent(ev) {
     const message = data.message && typeof data.message === 'object' ? data.message : data
     const text = dshTextFromBlocks(message.content)
     const files = dshFilesFromBlocks(message.content)
-    if (!text && files.length === 0) return null
+    const images = dshImagesFromBlocks(message.content)
+    if (!text && files.length === 0 && images.length === 0) return null
     const messageId = typeof data.id === 'string' ? data.id : (typeof message.id === 'string' ? message.id : null)
     return {
       role: 'assistant',
       text: text.slice(0, MAX_MESSAGE_CHARS),
       ...(files.length ? { files } : {}),
+      ...(images.length ? { images } : {}),
       at,
       seq: Number.isFinite(ev.seq) ? ev.seq : null,
       id: `dsh:${ev.seq ?? ''}`,
@@ -699,6 +727,7 @@ function collectDshFileRefs(file) {
       const msg = dshDialogFromEvent(ev)
       if (!msg) continue
       for (const f of msg.files || []) result.attachments.set(f.attachmentId, f)
+      for (const img of msg.images || []) result.attachments.set(img.attachmentId, img)
       for (const p of extractLocalFileLinks(msg.text)) result.paths.add(pathKey(p))
     }
   }
@@ -782,15 +811,24 @@ export function resolveSessionFile({ source, sessionsRoot, codexRoot, sessionId,
     if (!info) return { ok: false, code: 'FILE_NOT_REFERENCED', error: '该附件不属于本会话' }
     const hex = id.slice(7)
     const dshHome = dshHomeFromSessionsRoot(sessionsRoot)
-    const candidates = [
-      path.join(dshHome, 'attachments', 'v1', 'file-objects', hex.slice(0, 2), hex),
-      path.join(dshHome, 'attachments', 'v1', 'files', hex.slice(0, 2), hex, info.name),
-    ]
+    const candidates = info.kind === 'image'
+      ? [path.join(dshHome, 'attachments', 'v1', 'objects', hex.slice(0, 2), hex)]
+      : [
+          path.join(dshHome, 'attachments', 'v1', 'file-objects', hex.slice(0, 2), hex),
+          path.join(dshHome, 'attachments', 'v1', 'files', hex.slice(0, 2), hex, info.name),
+        ]
     for (const candidate of candidates) {
       try {
         const st = fs.statSync(candidate)
         if (!st.isFile()) continue
-        return { ok: true, path: candidate, name: info.name || path.basename(candidate), bytes: st.size, attachmentId: id }
+        return {
+          ok: true,
+          path: candidate,
+          name: info.name || path.basename(candidate),
+          bytes: st.size,
+          attachmentId: id,
+          kind: info.kind || 'file',
+        }
       } catch {
         /* 下一个候选 */
       }
