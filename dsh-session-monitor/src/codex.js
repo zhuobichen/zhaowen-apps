@@ -305,6 +305,7 @@ export class CodexScanner {
       sessionId: rec.sessionId,
       title: rec.title || '未命名会话',
       workspace: basenameOf(rec.cwd),
+      workspaceId: rec.cwd ? 'cwd:' + rec.cwd : '',
       cwd: rec.cwd,
       endedAt: end.at,
       durationMs: end.durationMs,
@@ -368,6 +369,7 @@ export class CodexScanner {
         sessionId: rec.sessionId,
         title: rec.title || '未命名会话',
         workspace: basenameOf(rec.cwd),
+        workspaceId: rec.cwd ? 'cwd:' + rec.cwd : '',
         cwd: rec.cwd,
         lastActivityAt,
       }

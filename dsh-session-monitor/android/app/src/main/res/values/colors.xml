@@ -5,14 +5,14 @@
     <color name="surface2">#EFE7D8</color>
     <color name="ink">#231D15</color>
     <color name="ink2">#6F6558</color>
-    <color name="ink3">#9C9184</color>
+    <color name="ink3">#655D53</color>
     <color name="hairline">#E4DAC8</color>
     <color name="accent">#C25E3A</color>
     <color name="accentSoft">#F4E0D3</color>
     <color name="accentInk">#9F4C2D</color>
     <color name="teal">#2F6D62</color>
     <color name="ok">#3E7C4F</color>
-    <color name="warn">#B97F24</color>
+    <color name="warn">#835307</color>
     <color name="warnSoft">#F6EAD0</color>
-    <color name="bad">#B4483C</color>
+    <color name="bad">#A3312F</color>
 </resources>

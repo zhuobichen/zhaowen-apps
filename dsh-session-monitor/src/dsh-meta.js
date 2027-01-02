@@ -133,6 +133,14 @@ export class DshMetadata {
     return base || ''
   }
 
+  /** 稳定的工作区编号：优先 DSH 的 workspaceId，否则用工作目录（同名工作区可区分） */
+  workspaceIdOf(sessionId, cwd) {
+    const hit = this.workspace.bySession.get(bareSessionId(sessionId))
+    if (hit && hit.id) return hit.id
+    const dir = String(cwd || '').trim()
+    return dir ? 'cwd:' + dir : ''
+  }
+
   /** 侧栏里能看到的所有未归档会话（按工作区顺序） */
   listWorkspaceSessions() {
     const out = []
@@ -200,6 +208,7 @@ export class DshMetadata {
           seq: 0,
           id: `pending:${msgId || out.length}`,
           msgId: msgId || null,
+          rpcId: source && typeof source.rpcId === 'string' ? source.rpcId : null,
           pending: true,
         })
       }

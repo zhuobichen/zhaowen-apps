@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.DshMonitor" parent="Theme.Material3.Light.NoActionBar">
+    <style name="Theme.DshMonitor" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/accent</item>
         <item name="colorOnPrimary">#FFFFFF</item>
         <item name="colorSurface">@color/paper</item>
         <item name="android:windowBackground">@color/paper</item>
         <item name="android:statusBarColor">@color/paper</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightStatusBar">@bool/lightBars</item>
         <item name="android:navigationBarColor">@color/paper</item>
+        <item name="android:windowLightNavigationBar">@bool/lightBars</item>
     </style>
+    <bool name="lightBars">true</bool>
 </resources>

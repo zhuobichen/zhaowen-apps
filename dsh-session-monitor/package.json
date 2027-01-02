@@ -1,13 +1,13 @@
 {
   "name": "dsh-session-monitor",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "description": "监视 DeepSeek Harness 与 Codex 会话：运行中/全部未归档会话、实时进展、Markdown 历史与发送、完成通知。",
   "type": "module",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/launcher.js",
-    "test": "node --test test/monitor.test.js test/history.test.js test/send.test.js",
+    "test": "node --test test/monitor.test.js test/history.test.js test/send.test.js test/security.test.js",
     "icons": "python scripts/make-icons.py"
   }
 }

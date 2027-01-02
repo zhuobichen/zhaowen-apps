@@ -15,8 +15,10 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { codexHome } from './codex.js'
-import { readHistory } from './history.js'
-import { createSender } from './send.js'
+import { createSender, validateSendRequest } from './send.js'
+import { DeviceStore, rolePermissions } from './devices.js'
+import { ReceiptStore } from './receipts.js'
+import { CompletionFeed } from './completions.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const APP_DIR = path.resolve(__dirname, '..')
@@ -115,6 +117,80 @@ let sessionsRoot = null
 let lastSnapshot = null
 const sseClients = new Set()
 let sender = null
+let devicesStore = null
+let receiptsStore = null
+let feedStore = null
+let lastScan = { ok: false, lastSuccessAt: 0, error: '正在读取…' }
+let historyWorker = null
+let historySeq = 0
+const historyPending = new Map()
+
+function initServices() {
+  const dir = appDataDir()
+  devicesStore = new DeviceStore({ file: path.join(dir, 'devices.json') })
+  receiptsStore = new ReceiptStore({ file: path.join(dir, 'receipts.json') })
+  feedStore = new CompletionFeed({ file: path.join(dir, 'completions.json') })
+}
+
+function ensureHistoryWorker() {
+  if (historyWorker) return historyWorker
+  const current = new Worker(new URL('./history-worker.js', import.meta.url), { execArgv: [] })
+  historyWorker = current
+  current.on('message', (message) => {
+    const pending = historyPending.get(message.id)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    historyPending.delete(message.id)
+    pending.resolve(message.result)
+  })
+  const failAll = (error) => {
+    if (historyWorker === current) historyWorker = null
+    for (const [id, pending] of historyPending) {
+      clearTimeout(pending.timer)
+      pending.resolve({ ok: false, code: 'HISTORY_READ_FAILED', error: error || '历史读取线程退出' })
+      historyPending.delete(id)
+    }
+  }
+  current.on('error', (error) => failAll(error && error.message ? error.message : String(error)))
+  current.on('exit', (code) => {
+    if (code !== 0) failAll(`历史读取线程退出（code=${code}）`)
+    else if (historyWorker === current) historyWorker = null
+  })
+  return current
+}
+
+function requestHistory(req, timeoutMs = 20000) {
+  const active = ensureHistoryWorker()
+  const id = ++historySeq
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      historyPending.delete(id)
+      resolve({ ok: false, code: 'HISTORY_TIMEOUT', error: '历史读取超时' })
+    }, timeoutMs)
+    historyPending.set(id, { resolve, timer })
+    try {
+      active.postMessage({ type: 'history', id, req })
+    } catch (error) {
+      clearTimeout(timer)
+      historyPending.delete(id)
+      resolve({ ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) })
+    }
+  })
+}
+
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || '')).digest('hex')
+}
+
+function resolveKnownSession(source, sessionId) {
+  if (!lastSnapshot) return null
+  const pools = [lastSnapshot.all || [], lastSnapshot.running || [], lastSnapshot.completed || []]
+  for (const pool of pools) {
+    const hit = pool.find((item) => (item.source || 'dsh') === source && item.sessionId === sessionId)
+    if (hit) return hit
+  }
+  return null
+}
 
 function getSender() {
   if (!sender) {
@@ -152,13 +228,25 @@ function startScanner() {
     execArgv: [],
   })
   worker = current
+  lastScan = { ok: false, lastSuccessAt: 0, error: '正在读取…' }
   current.on('message', (message) => {
     if (worker !== current) return
     if (message.type === 'scan') {
-      lastSnapshot = message.snapshot
+      const snap = message.snapshot
+      const scan = snap.scan && typeof snap.scan === 'object' ? snap.scan : { ok: true, error: '' }
+      lastScan = { ok: scan.ok !== false, lastSuccessAt: Date.now(), error: scan.error || '' }
+      lastSnapshot = { ...snap, scan: lastScan }
+      if (Array.isArray(message.completions) && feedStore) {
+        for (const item of message.completions) feedStore.append(item)
+      }
       broadcastSnapshot()
     } else if (message.type === 'error') {
       console.error('[scan] error:', message.message)
+      lastScan = { ...lastScan, ok: false, error: message.message || '扫描失败' }
+      if (lastSnapshot) {
+        lastSnapshot = { ...lastSnapshot, scan: lastScan }
+        broadcastSnapshot()
+      }
     }
   })
   current.on('error', (error) => console.error('[worker] failed:', error && error.message))
@@ -338,6 +426,22 @@ function readJsonBody(req) {
   })
 }
 
+function networkUrls(port) {
+  const urls = []
+  try {
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const entry of list || []) {
+        if (entry.family === 'IPv4' && !entry.internal) urls.push(`http://${entry.address}:${port}`)
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  // Tailscale 地址排前面（手机在外网也能连）
+  urls.sort((a, b) => Number(b.includes('://100.')) - Number(a.includes('://100.')))
+  return urls
+}
+
 export function createHttpServer(token, version = '0.0.0') {
   const server = http.createServer(async (req, res) => {
     const url = new URL(String(req.url || '/'), 'http://127.0.0.1')
@@ -345,9 +449,43 @@ export function createHttpServer(token, version = '0.0.0') {
     const cookies = parseCookies(req.headers.cookie)
     const queryToken = url.searchParams.get('t') || ''
     const authHeader = String(req.headers.authorization || '')
-    const authed = queryToken === token || cookies.dsm_token === token || authHeader === `Bearer ${token}`
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+    const localAuthed = queryToken === token || cookies.dsm_token === token || bearer === token
+    const device = !localAuthed && bearer && devicesStore ? devicesStore.authenticate(bearer) : null
+    const authed = localAuthed || Boolean(device)
+    const deviceId = device ? device.id : null
+    const perms = device ? rolePermissions(device.role) : { watch: true, read: true, send: true }
+    const deny = (status, code, error) => sendJson(res, status, { ok: false, code, error })
+
+    const fail = (status, code, error) => {
+      deny(status, code, error)
+    }
+
+    // ---- 匿名配对入口（用一次性配对码换设备独立凭据，默认只有监视权限） ----
+    if (method === 'GET' && url.pathname === '/api/pair/info') {
+      const checked = devicesStore ? devicesStore.peekCode(url.searchParams.get('code') || '') : { ok: false, error: '服务未就绪' }
+      if (!checked.ok) {
+        fail(400, checked.code || 'PAIR_CODE_INVALID', checked.error || '配对码无效')
+        return
+      }
+      sendJson(res, 200, { ok: true, serverName: os.hostname(), version })
+      return
+    }
+    if (method === 'POST' && url.pathname === '/api/pair') {
+      const body = await readJsonBody(req)
+      const result = devicesStore
+        ? devicesStore.pair({ code: body?.code, name: body?.name, platform: body?.platform })
+        : { ok: false, error: '服务未就绪' }
+      if (result.ok) result.serverName = os.hostname()
+      sendJson(res, result.ok ? 200 : 400, result)
+      return
+    }
 
     if (!authed) {
+      if (url.pathname.startsWith('/api/')) {
+        fail(401, 'UNAUTHORIZED', '未配对或凭据已失效')
+        return
+      }
       res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
       res.end('unauthorized')
       return
@@ -355,23 +493,25 @@ export function createHttpServer(token, version = '0.0.0') {
     if (queryToken === token && url.pathname === '/') {
       res.setHeader('set-cookie', `dsm_token=${token}; HttpOnly; SameSite=Strict; Path=/`)
     }
-
-    // ---- 静态文件 ----
-    if (method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-      serveFile(res, path.join(RENDERER_DIR, 'index.html'))
-      return
-    }
-    if (method === 'GET' && (url.pathname === '/app.js' || url.pathname === '/style.css')) {
-      serveFile(res, path.join(RENDERER_DIR, url.pathname.slice(1)))
-      return
-    }
-    if (method === 'GET' && url.pathname === '/icon.png') {
-      serveFile(res, path.join(APP_DIR, 'assets', 'icon.png'))
-      return
+    const requireLocal = () => {
+      if (localAuthed) return true
+      fail(403, 'FORBIDDEN', '该接口仅本机窗口可用')
+      return false
     }
 
-    // ---- API ----
+    // ---- 静态文件（仅本机窗口） ----
+    if (method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/app.js' || url.pathname === '/style.css' || url.pathname === '/icon.png')) {
+      if (!requireLocal()) return
+      const file = url.pathname === '/icon.png'
+        ? path.join(APP_DIR, 'assets', 'icon.png')
+        : path.join(RENDERER_DIR, url.pathname === '/' || url.pathname === '/index.html' ? 'index.html' : url.pathname.slice(1))
+      serveFile(res, file)
+      return
+    }
+
+    // ---- 本机管理 API（设备凭据一律 403） ----
     if (method === 'GET' && url.pathname === '/api/snapshot') {
+      if (!requireLocal()) return
       sendJson(res, 200, lastSnapshot)
       return
     }
@@ -379,19 +519,20 @@ export function createHttpServer(token, version = '0.0.0') {
     if (method === 'GET' && url.pathname === '/api/mobile/snapshot') {
       const snap = lastSnapshot
       const compact = snap === null
-        ? { ok: true, loading: true, serverTime: Date.now(), running: [], completed: [], sessions: [], subagents: [] }
+        ? { ok: true, loading: true, serverTime: Date.now(), scan: lastScan, running: [], completed: [], sessions: [], subagents: [] }
         : {
             ok: true,
             loading: false,
             serverTime: Date.now(),
             updatedAt: snap.updatedAt,
-            codexRoot: snap.codexRoot || codexHome(),
+            scan: lastScan,
             sources: snap.sources || null,
             running: (snap.running || []).map((item) => ({
               source: item.source || 'dsh',
               sessionId: item.sessionId,
               title: item.title,
               workspace: item.workspace,
+              workspaceId: item.workspaceId || '',
               runningSince: item.runningSince,
               lastActivityAt: item.lastActivityAt,
               quietMs: item.quietMs,
@@ -403,6 +544,7 @@ export function createHttpServer(token, version = '0.0.0') {
               sessionId: item.sessionId,
               title: item.title,
               workspace: item.workspace,
+              workspaceId: item.workspaceId || '',
               endedAt: item.endedAt,
               durationMs: item.durationMs,
               reason: item.reason,
@@ -417,6 +559,7 @@ export function createHttpServer(token, version = '0.0.0') {
               sessionId: item.sessionId,
               title: item.title,
               workspace: item.workspace,
+              workspaceId: item.workspaceId || '',
               status: item.status || 'idle',
               runningSince: item.runningSince || 0,
               lastActivityAt: item.lastActivityAt || 0,
@@ -434,6 +577,7 @@ export function createHttpServer(token, version = '0.0.0') {
               parentId: item.parentId || '',
               title: item.title || '子代理会话',
               workspace: item.workspace || '',
+              workspaceId: item.workspaceId || '',
               running: Boolean(item.running),
               runningSince: item.runningSince || 0,
               lastActivityAt: item.lastActivityAt || 0,
@@ -443,15 +587,30 @@ export function createHttpServer(token, version = '0.0.0') {
       sendJson(res, 200, compact)
       return
     }
+    // 手机端：结束事件游标（断线重连补通知；首次不带 since 只建基线）
+    if (method === 'GET' && url.pathname === '/api/mobile/events') {
+      const sinceRaw = url.searchParams.get('since')
+      if (!sinceRaw || sinceRaw === '-1' || sinceRaw === 'baseline') {
+        sendJson(res, 200, { ok: true, baseline: true, items: [], latestId: feedStore ? feedStore.latestId() : 0 })
+        return
+      }
+      const page = feedStore ? feedStore.since(sinceRaw) : { items: [], latestId: 0 }
+      sendJson(res, 200, { ok: true, baseline: false, items: page.items, latestId: page.latestId })
+      return
+    }
     // 手机端：只读历史对话（server 明确过滤掉工具调用/结果与推理内容）
     if (method === 'GET' && url.pathname === '/api/mobile/history') {
+      if (!perms.read) {
+        fail(403, 'FORBIDDEN', '该设备没有查看历史的权限（请在电脑端把设备权限改为「可阅读」）')
+        return
+      }
       const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
       const sessionId = url.searchParams.get('sessionId') || ''
       const limit = url.searchParams.get('limit') || '60'
       const before = url.searchParams.get('before') || ''
       let result
       try {
-        result = readHistory({
+        result = await requestHistory({
           source,
           sessionsRoot,
           codexRoot: lastSnapshot?.codexRoot || codexHome(),
@@ -462,31 +621,116 @@ export function createHttpServer(token, version = '0.0.0') {
       } catch (error) {
         result = { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }
       }
+      // 历史里出现与请求编号对应的用户消息 → 回执标为「已写入会话」
+      if (result && result.ok && receiptsStore) {
+        const rpcMap = new Map()
+        for (const m of result.messages || []) {
+          if (m && m.rpcId) rpcMap.set(m.rpcId, m.msgId || m.id || null)
+        }
+        for (const p of result.pending || []) {
+          if (p && p.rpcId) rpcMap.set(p.rpcId, p.msgId || p.id || null)
+        }
+        if (rpcMap.size > 0) receiptsStore.reconcile(sessionId, rpcMap)
+      }
       sendJson(res, 200, result)
+      return
+    }
+    // 发送回执查询
+    if (method === 'GET' && url.pathname === '/api/mobile/send-status') {
+      const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
+      const sessionId = url.searchParams.get('sessionId') || ''
+      const requestId = url.searchParams.get('requestId') || ''
+      const receipt = receiptsStore ? receiptsStore.get({ deviceId: deviceId || 'local', source, sessionId, requestId }) : null
+      if (!receipt) {
+        fail(404, 'RECEIPT_NOT_FOUND', '没有这个请求编号的回执')
+        return
+      }
+      sendJson(res, 200, { ok: true, ...receiptsStore.public(receipt) })
       return
     }
     // 手机端：给对应会话发消息（仅文本；投递回执 ≠ 模型已回复）
     if (method === 'POST' && url.pathname === '/api/mobile/send') {
+      if (!perms.send) {
+        fail(403, 'FORBIDDEN', '该设备没有发送权限（请在电脑端把设备权限改为「可发送」）')
+        return
+      }
       const body = await readJsonBody(req)
       const source = body && body.source === 'codex' ? 'codex' : (body && body.source === 'dsh' ? 'dsh' : '')
       const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
       const text = typeof body?.text === 'string' ? body.text : ''
-      const known = [...(lastSnapshot?.running || []), ...(lastSnapshot?.completed || [])]
-        .find((item) => (item.source || 'dsh') === source && item.sessionId === sessionId)
+      const requestId = typeof body?.clientRequestId === 'string' ? body.clientRequestId.trim() : ''
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,120}$/.test(requestId)) {
+        fail(400, 'INVALID_REQUEST_ID', '缺少或非法的客户端请求编号 clientRequestId')
+        return
+      }
+      const checked = validateSendRequest({ source, sessionId, text })
+      if (!checked.ok) {
+        sendJson(res, 400, checked)
+        return
+      }
+      const identity = { deviceId: deviceId || 'local', source, sessionId, requestId }
+      const existing = receiptsStore ? receiptsStore.get(identity) : null
+      if (existing) {
+        if (existing.textHash !== sha256Text(checked.text)) {
+          fail(409, 'REQUEST_CONFLICT', '同一个请求编号对应了不同内容')
+          return
+        }
+        sendJson(res, 200, {
+          ok: existing.state !== 'failed',
+          accepted: existing.state === 'queued' || existing.state === 'accepted' || existing.state === 'delivered',
+          ...receiptsStore.public(existing),
+        })
+        return
+      }
+      // 从完整会话索引（含空闲会话）确认工作目录；无效则停止发送
+      const known = resolveKnownSession(source, sessionId)
+      if (source === 'codex' && (!known || !known.cwd)) {
+        fail(400, 'SESSION_NOT_FOUND', '找不到该 Codex 会话或其工作目录，已停止发送')
+        return
+      }
+      let cwd = known?.cwd
+      if (source === 'codex' && cwd) {
+        try {
+          if (!fs.statSync(cwd).isDirectory()) cwd = ''
+        } catch {
+          cwd = ''
+        }
+        if (!cwd) {
+          fail(400, 'SESSION_DIR_UNAVAILABLE', 'Codex 会话的工作目录已不存在，已停止发送，请重新定位')
+          return
+        }
+      }
+      const receipt = receiptsStore ? receiptsStore.create({ ...identity, text: checked.text }) : null
       let result
       try {
-        result = await getSender().send({ source, sessionId, text, cwd: known?.cwd })
+        result = await getSender().send({ source, sessionId, text: checked.text, cwd, requestId })
       } catch (error) {
         result = { ok: false, code: 'SEND_FAILED', error: error && error.message ? error.message : String(error) }
       }
-      if (!result.ok && result.code === 'INVALID_SESSION_ID' && !/^[A-Za-z0-9][A-Za-z0-9_.-]{5,160}$/.test(sessionId)) {
-        sendJson(res, 400, result)
-        return
+      if (receipt) {
+        if (result.ok) {
+          const state = result.via === 'dsh-bridge' ? 'queued' : 'accepted'
+          receiptsStore.update(receipt, { state, messageId: result.messageId || null, via: result.via || null })
+        } else {
+          const state = result.code === 'BRIDGE_TIMEOUT' || result.code === 'UNKNOWN_DELIVERY' ? 'unknown' : 'failed'
+          receiptsStore.update(receipt, { state, error: result.error || '发送失败' })
+        }
       }
-      sendJson(res, result.ok ? 200 : result.code === 'SESSION_BUSY' ? 409 : 400, result)
+      const status = result.ok ? 200 : result.code === 'SESSION_BUSY' ? 409 : 400
+      sendJson(res, status, {
+        ok: result.ok,
+        accepted: Boolean(result.accepted),
+        requestId,
+        state: receipt ? receipt.state : (result.ok ? 'accepted' : 'failed'),
+        messageId: receipt ? receipt.messageId : (result.messageId || null),
+        via: result.via || null,
+        code: result.code || '',
+        error: result.error || '',
+      })
       return
     }
     if (method === 'GET' && url.pathname === '/api/events') {
+      if (!requireLocal()) return
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-store',
@@ -512,11 +756,13 @@ export function createHttpServer(token, version = '0.0.0') {
       return
     }
     if (method === 'POST' && url.pathname === '/api/choose-root') {
+      if (!requireLocal()) return
       const result = await chooseRootDialog()
       sendJson(res, 200, result)
       return
     }
     if (method === 'POST' && url.pathname === '/api/open-root') {
+      if (!requireLocal()) return
       if (sessionsRoot) {
         try {
           spawn('explorer.exe', [sessionsRoot], { detached: true, stdio: 'ignore' }).unref()
@@ -528,38 +774,65 @@ export function createHttpServer(token, version = '0.0.0') {
       return
     }
     if (method === 'GET' && url.pathname === '/api/prefs') {
+      if (!requireLocal()) return
       const address = server.address()
       const port = address && typeof address === 'object' ? address.port : DEFAULT_PORT
-      const urls = []
-      try {
-        for (const list of Object.values(os.networkInterfaces())) {
-          for (const entry of list || []) {
-            if (entry.family === 'IPv4' && !entry.internal) urls.push(`http://${entry.address}:${port}`)
-          }
-        }
-      } catch {
-        /* ignore */
-      }
-      // Tailscale 地址排前面（手机在外网也能连）
-      urls.sort((a, b) => Number(b.includes('://100.')) - Number(a.includes('://100.')))
       sendJson(res, 200, {
         openAtLogin: isAutostartEnabled(),
         version,
         sessionsRoot,
         port,
-        pairing: { token, urls },
+        pairing: { urls: networkUrls(port), serverName: os.hostname() },
       })
       return
     }
     if (method === 'POST' && url.pathname === '/api/prefs') {
+      if (!requireLocal()) return
       const body = await readJsonBody(req)
       if (body && body.openAtLogin !== undefined) setAutostart(Boolean(body.openAtLogin))
       sendJson(res, 200, { openAtLogin: isAutostartEnabled() })
       return
     }
     if (method === 'POST' && url.pathname === '/api/quit') {
+      if (!requireLocal()) return
       sendJson(res, 200, { ok: true })
       setTimeout(() => shutdown(0), 100)
+      return
+    }
+    // ---- 本机配对管理：签发一次性配对码、查看设备、逐台授权/撤销 ----
+    if (method === 'POST' && url.pathname === '/api/pairing/code') {
+      if (!requireLocal()) return
+      const address = server.address()
+      const port = address && typeof address === 'object' ? address.port : DEFAULT_PORT
+      const issued = devicesStore ? devicesStore.issueCode(120000) : null
+      if (!issued) {
+        fail(503, 'NOT_READY', '服务未就绪')
+        return
+      }
+      sendJson(res, 200, { ok: true, ...issued, serverName: os.hostname(), urls: networkUrls(port) })
+      return
+    }
+    if (method === 'GET' && url.pathname === '/api/devices') {
+      if (!requireLocal()) return
+      sendJson(res, 200, { ok: true, devices: devicesStore ? devicesStore.list() : [] })
+      return
+    }
+    if (method === 'POST' && url.pathname === '/api/devices/role') {
+      if (!requireLocal()) return
+      const body = await readJsonBody(req)
+      const result = devicesStore
+        ? devicesStore.setRole(String(body?.id || ''), String(body?.role || ''))
+        : { ok: false, code: 'NOT_READY', error: '服务未就绪' }
+      sendJson(res, result.ok ? 200 : 400, result)
+      return
+    }
+    if (method === 'POST' && url.pathname === '/api/devices/revoke') {
+      if (!requireLocal()) return
+      const body = await readJsonBody(req)
+      const result = devicesStore
+        ? devicesStore.revoke(String(body?.id || ''))
+        : { ok: false, code: 'NOT_READY', error: '服务未就绪' }
+      sendJson(res, result.ok ? 200 : 400, result)
       return
     }
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
@@ -616,6 +889,7 @@ export async function startServer({ port = DEFAULT_PORT, version = '0.0.0' } = {
     /* 保持原环境 */
   }
   const config = loadConfig()
+  initServices()
   // 稳定令牌：手机 App 配对用，保存在 .data/config.json（不进仓库）
   let token = typeof config.apiToken === 'string' && config.apiToken.length >= 16 ? config.apiToken : ''
   if (!token) {

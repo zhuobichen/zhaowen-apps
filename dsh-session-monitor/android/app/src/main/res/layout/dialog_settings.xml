@@ -14,64 +14,37 @@
         android:paddingBottom="10dp">
 
         <TextView
+            android:id="@+id/textPaired"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:lineSpacingExtra="3dp"
+            android:text="正在读取配对信息…"
+            android:textColor="@color/ink"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
             android:lineSpacingExtra="2dp"
-            android:text="电脑上先运行 dsh-session-monitor（双击 启动.vbs）。手机和电脑在同一 Wi-Fi，或手机也开着 Tailscale 时，可在外面连回电脑。"
+            android:text="手机默认只有「监视（只看状态）」权限。需要看对话或发消息，请在电脑窗口 设置 → 手机 App 配对 里给这台设备授权，可随时撤销。"
             android:textColor="@color/ink2"
             android:textSize="12sp" />
 
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:text="电脑地址（每行一个，按顺序尝试）"
-            android:textColor="@color/ink"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <EditText
-            android:id="@+id/editServers"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="@drawable/bg_input"
-            android:fontFamily="monospace"
-            android:hint="http://100.x.x.x:47810"
-            android:inputType="textMultiLine|textNoSuggestions"
-            android:minLines="2"
-            android:padding="10dp"
-            android:textColor="@color/ink"
-            android:textColorHint="@color/ink3"
-            android:textSize="13sp" />
-
-        <TextView
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnRepair"
+            style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="访问令牌（在电脑版页面 设置 → 手机 App 配对 里看）"
+            android:text="重新配对 / 取消本机配对"
             android:textColor="@color/ink"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <EditText
-            android:id="@+id/editToken"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="@drawable/bg_input"
-            android:fontFamily="monospace"
-            android:hint="令牌"
-            android:inputType="textNoSuggestions"
-            android:padding="10dp"
-            android:textColor="@color/ink"
-            android:textColorHint="@color/ink3"
-            android:textSize="13sp" />
+            app:strokeColor="@color/hairline" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -100,7 +73,7 @@
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/switchMonitor"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
+                android:layout_height="48dp" />
         </LinearLayout>
 
         <com.google.android.material.button.MaterialButton
@@ -115,22 +88,12 @@
             android:textSize="12.5sp" />
 
         <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnTest"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="测试连接"
-            android:textColor="@color/ink"
-            app:strokeColor="@color/hairline" />
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnSave"
+            android:id="@+id/btnClose"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:backgroundTint="@color/accent"
-            android:text="保存并开始监视"
+            android:text="关闭"
             android:textColor="#FFFFFF" />
     </LinearLayout>
 </ScrollView>

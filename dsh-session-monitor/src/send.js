@@ -79,12 +79,12 @@ function readJson(file) {
   }
 }
 
-async function postBridge(info, { sessionId, text }) {
+async function postBridge(info, { sessionId, text, requestId }) {
   const res = await fetch(`http://127.0.0.1:${info.port}/send`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${info.token}` },
-    body: JSON.stringify({ sessionId, text }),
-    signal: AbortSignal.timeout(15000),
+    body: JSON.stringify({ sessionId, text, ...(requestId ? { requestId } : {}) }),
+    signal: AbortSignal.timeout(35000),
   })
   let body = null
   try {
@@ -102,7 +102,7 @@ async function postBridge(info, { sessionId, text }) {
   return { ok: true, accepted: true, sessionId, via: 'dsh-bridge', messageId: body.messageId || body.message_id || null }
 }
 
-export async function sendDshViaBridge({ appDataDir, dshHome, env = process.env, sessionId, text }) {
+export async function sendDshViaBridge({ appDataDir, dshHome, env = process.env, sessionId, text, requestId }) {
   const files = []
   if (env.DSH_MONITOR_BRIDGE_FILE) files.push(env.DSH_MONITOR_BRIDGE_FILE)
   if (appDataDir) files.push(path.join(appDataDir, 'dsh-bridge.json'))
@@ -112,7 +112,7 @@ export async function sendDshViaBridge({ appDataDir, dshHome, env = process.env,
     const info = readJson(file)
     if (!info || !Number.isInteger(info.port) || !info.token) continue
     try {
-      return await postBridge(info, { sessionId, text })
+      return await postBridge(info, { sessionId, text, requestId })
     } catch (error) {
       const code = error && error.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
       lastUnreachable = { ok: false, code, error: `DSH 桥不可用：${error && error.message ? error.message : String(error)}` }
@@ -215,7 +215,7 @@ export function createSender({ appDataDir, dshHome, codexHome, env = process.env
   const pending = new Map()
   return {
     pending,
-    async send({ source, sessionId, text, cwd } = {}) {
+    async send({ source, sessionId, text, cwd, requestId } = {}) {
       const checked = validateSendRequest({ source, sessionId, text })
       if (!checked.ok) return checked
       const key = `${source}:${sessionId}`
@@ -223,7 +223,7 @@ export function createSender({ appDataDir, dshHome, codexHome, env = process.env
       if (source === 'dsh') {
         pending.set(key, { sentinel: true })
         try {
-          const bridged = await sendDshViaBridge({ appDataDir, dshHome, env, sessionId, text: checked.text })
+          const bridged = await sendDshViaBridge({ appDataDir, dshHome, env, sessionId, text: checked.text, requestId })
           if (bridged.ok || (bridged.code !== 'BRIDGE_UNAVAILABLE' && bridged.code !== 'BRIDGE_UNREACHABLE')) return bridged
         } finally {
           pending.delete(key)

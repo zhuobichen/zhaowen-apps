@@ -18,8 +18,8 @@
 
         <TextView
             android:id="@+id/btnBack"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
             android:contentDescription="返回"
@@ -125,6 +125,16 @@
             android:orientation="vertical" />
     </ScrollView>
 
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnNewHint"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal"
+        android:text="有新消息 · 查看最新"
+        android:textColor="@color/accentInk"
+        android:visibility="gone" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -147,7 +157,7 @@
             android:inputType="textMultiLine|textNoSuggestions"
             android:maxLength="16000"
             android:maxLines="4"
-            android:minHeight="42dp"
+            android:minHeight="48dp"
             android:padding="10dp"
             android:textColor="@color/ink"
             android:textColorHint="@color/ink3"

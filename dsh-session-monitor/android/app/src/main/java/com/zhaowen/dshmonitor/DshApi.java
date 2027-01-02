@@ -22,6 +22,7 @@ public class DshApi {
         public String sessionId = "";
         public String title = "";
         public String workspace = "";
+        public String workspaceId = "";
         public String reason = "";
         public long runningSince;
         public long lastActivityAt;
@@ -39,6 +40,9 @@ public class DshApi {
     public static class Snapshot {
         public boolean loading;
         public long updatedAt;
+        public long scanLastSuccessAt = 0;
+        public boolean scanOk = true;
+        public String scanError = "";
         public String server = "";
         public final List<Item> running = new ArrayList<>();
         public final List<Item> completed = new ArrayList<>();
@@ -59,7 +63,11 @@ public class DshApi {
         public long seq;
         public String id = "";
         public String msgId = "";
+        public String rpcId = "";
         public boolean pending = false;
+        public String localRequestId = "";
+        public String localState = "";
+        public String localError = "";
     }
 
     public static class Progress {
@@ -94,6 +102,7 @@ public class DshApi {
         public String title = "";
         public String workspace = "";
         public boolean hasMore;
+        public boolean truncated;
         public long oldestSeq;
         public final List<HistoryMessage> messages = new ArrayList<>();
         public final List<HistoryMessage> pending = new ArrayList<>();
@@ -105,6 +114,48 @@ public class DshApi {
         public boolean accepted;
         public String error = "";
         public String code = "";
+        public String state = "";
+        public String requestId = "";
+        public String messageId = "";
+        public String via = "";
+    }
+
+    public static class PairInfo {
+        public boolean ok;
+        public String error = "";
+        public String code = "";
+        public String serverName = "";
+        public String version = "";
+    }
+
+    public static class PairResult {
+        public boolean ok;
+        public String error = "";
+        public String code = "";
+        public String serverName = "";
+        public String deviceId = "";
+        public String deviceToken = "";
+        public String role = "";
+    }
+
+    public static class EventItem {
+        public long id;
+        public String source = "dsh";
+        public String sessionId = "";
+        public String title = "";
+        public String workspace = "";
+        public long endedAt;
+        public boolean hasDuration;
+        public long durationMs;
+        public String reason = "completed";
+    }
+
+    public static class EventsResult {
+        public boolean ok;
+        public boolean baseline;
+        public long latestId;
+        public String error = "";
+        public final List<EventItem> items = new ArrayList<>();
     }
 
     public static Result fetch(List<String> servers, String token) {
@@ -123,6 +174,10 @@ public class DshApi {
                 c.setRequestMethod("GET");
                 c.setRequestProperty("Authorization", "Bearer " + token);
                 int code = c.getResponseCode();
+                if (code == 401) {
+                    lastError = "未配对或凭据已失效（HTTP 401），请重新配对";
+                    continue;
+                }
                 if (code != 200) {
                     lastError = "HTTP " + code + " · " + base;
                     continue;
@@ -148,6 +203,12 @@ public class DshApi {
         Snapshot snap = new Snapshot();
         snap.loading = obj.optBoolean("loading", false);
         snap.updatedAt = obj.optLong("updatedAt", 0);
+        JSONObject scan = obj.optJSONObject("scan");
+        if (scan != null) {
+            snap.scanLastSuccessAt = scan.optLong("lastSuccessAt", 0);
+            snap.scanOk = scan.optBoolean("ok", true);
+            snap.scanError = scan.optString("error", "");
+        }
         JSONArray run = obj.optJSONArray("running");
         if (run != null) {
             for (int i = 0; i < run.length(); i++) {
@@ -157,6 +218,7 @@ public class DshApi {
                 it.sessionId = o.optString("sessionId", "");
                 it.title = o.optString("title", "未命名会话");
                 it.workspace = o.optString("workspace", "");
+                it.workspaceId = o.optString("workspaceId", "");
                 it.runningSince = o.optLong("runningSince", 0);
                 it.lastActivityAt = o.optLong("lastActivityAt", 0);
                 it.quietMs = o.optLong("quietMs", 0);
@@ -214,6 +276,7 @@ public class DshApi {
         it.sessionId = o.optString("sessionId", "");
         it.title = o.optString("title", "未命名会话");
         it.workspace = o.optString("workspace", "");
+        it.workspaceId = o.optString("workspaceId", "");
         it.runningSince = o.optLong("runningSince", 0);
         it.lastActivityAt = o.optLong("lastActivityAt", 0);
         it.quietMs = o.optLong("quietMs", 0);
@@ -294,6 +357,7 @@ public class DshApi {
                 result.title = obj.optString("title", "");
                 result.workspace = obj.optString("workspace", "");
                 result.hasMore = obj.optBoolean("hasMore", false);
+                result.truncated = obj.optBoolean("truncated", false);
                 result.oldestSeq = obj.optLong("oldestSeq", 0);
                 JSONArray arr = obj.optJSONArray("messages");
                 if (arr != null) {
@@ -335,71 +399,272 @@ public class DshApi {
         m.seq = o.optLong("seq", 0);
         m.id = o.optString("id", "");
         m.msgId = o.optString("msgId", "");
+        m.rpcId = o.optString("rpcId", "");
         m.pending = o.optBoolean("pending", false);
         return m;
     }
 
-    public static SendResult send(List<String> servers, String token, String source, String sessionId, String text) {
+    /** 发送消息：只对配对的那一个地址尝试一次；结果不明时绝不自动换地址重发。 */
+    public static SendResult send(String base, String token, String source, String sessionId, String text, String clientRequestId) {
         SendResult result = new SendResult();
-        if (servers == null || servers.isEmpty()) {
+        result.requestId = clientRequestId == null ? "" : clientRequestId;
+        if (base == null || base.isEmpty()) {
+            result.error = "未配置电脑地址";
+            result.code = "NO_SERVER";
+            result.state = "failed";
+            return result;
+        }
+        HttpURLConnection c = null;
+        boolean requestMaybeSent = false;
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("source", source == null ? "dsh" : source);
+            payload.put("sessionId", sessionId == null ? "" : sessionId);
+            payload.put("text", text == null ? "" : text);
+            payload.put("clientRequestId", clientRequestId == null ? "" : clientRequestId);
+            byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            c = (HttpURLConnection) new URL(base + "/api/mobile/send").openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(45000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Authorization", "Bearer " + token);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setFixedLengthStreamingMode(bytes.length);
+            try (java.io.OutputStream out = c.getOutputStream()) {
+                out.write(bytes);
+            }
+            requestMaybeSent = true;
+            int code = c.getResponseCode();
+            InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            JSONObject obj = null;
+            try {
+                obj = new JSONObject(body);
+            } catch (Exception ignored) { }
+            if (obj != null) {
+                result.ok = obj.optBoolean("ok", false);
+                result.accepted = obj.optBoolean("accepted", false);
+                result.error = obj.optString("error", "");
+                result.code = obj.optString("code", "");
+                result.state = obj.optString("state", "");
+                result.messageId = obj.optString("messageId", "");
+                result.via = obj.optString("via", "");
+                String rid = obj.optString("requestId", "");
+                if (!rid.isEmpty()) result.requestId = rid;
+                if (result.ok) return result;
+                if (result.state.isEmpty()) result.state = "failed";
+                return result;
+            }
+            // 非 JSON 应答：HTTP 4xx 视为明确拒绝；5xx 或 2xx 无回执视为结果未知
+            result.ok = false;
+            if (code >= 400 && code < 500) {
+                result.error = "发送失败（HTTP " + code + "）";
+                result.code = "HTTP_" + code;
+                result.state = "failed";
+            } else {
+                result.error = "电脑端返回异常（HTTP " + code + "），投递结果未知（未自动重发）";
+                result.code = "UNKNOWN_DELIVERY";
+                result.state = "unknown";
+            }
+            return result;
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            result.ok = false;
+            String detail = msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg;
+            if (requestMaybeSent) {
+                result.error = "连接中断（" + detail + "），投递结果未知（未自动重发）";
+                result.code = "UNKNOWN_DELIVERY";
+                result.state = "unknown";
+            } else {
+                result.error = "连接不上电脑（" + detail + "），消息未发送";
+                result.code = "SEND_UNREACHABLE";
+                result.state = "failed";
+            }
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 读取回执状态（按客户端请求编号幂等查询）。 */
+    public static SendResult sendStatus(String base, String token, String source, String sessionId, String requestId) {
+        SendResult result = new SendResult();
+        result.requestId = requestId == null ? "" : requestId;
+        HttpURLConnection c = null;
+        try {
+            String q = "/api/mobile/send-status?source=" + URLEncoder.encode(source == null ? "dsh" : source, "UTF-8")
+                    + "&sessionId=" + URLEncoder.encode(sessionId == null ? "" : sessionId, "UTF-8")
+                    + "&requestId=" + URLEncoder.encode(requestId == null ? "" : requestId, "UTF-8");
+            c = (HttpURLConnection) new URL(base + q).openConnection();
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(6000);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("Authorization", "Bearer " + token);
+            int code = c.getResponseCode();
+            InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            JSONObject obj = new JSONObject(body);
+            result.ok = code == 200 && obj.optBoolean("ok", false);
+            result.state = obj.optString("state", "");
+            result.error = obj.optString("error", "");
+            result.code = obj.optString("code", "");
+            result.messageId = obj.optString("messageId", "");
+            result.accepted = "queued".equals(result.state) || "accepted".equals(result.state) || "delivered".equals(result.state);
+            return result;
+        } catch (Exception e) {
+            result.ok = false;
+            result.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            result.code = "STATUS_UNREACHABLE";
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    public static String normalizeBase(String base) {
+        String s = base == null ? "" : base.trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (!s.isEmpty() && !s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
+        return s;
+    }
+
+    /** 配对第一步：用一次性配对码确认电脑身份（不发送设备信息）。 */
+    public static PairInfo pairInfo(String base, String code) {
+        PairInfo result = new PairInfo();
+        String b = normalizeBase(base);
+        if (b.isEmpty()) {
+            result.error = "请填写电脑地址";
+            return result;
+        }
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(b + "/api/pair/info?code=" + URLEncoder.encode(code == null ? "" : code.trim(), "UTF-8")).openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(8000);
+            c.setRequestMethod("GET");
+            int status = c.getResponseCode();
+            InputStream stream = status >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            JSONObject obj = new JSONObject(body);
+            result.ok = status == 200 && obj.optBoolean("ok", false);
+            result.error = obj.optString("error", "");
+            result.code = obj.optString("code", "");
+            result.serverName = obj.optString("serverName", "");
+            result.version = obj.optString("version", "");
+            if (!result.ok && result.error.isEmpty()) result.error = "配对码无效（HTTP " + status + "）";
+            return result;
+        } catch (Exception e) {
+            result.ok = false;
+            result.error = "连不上电脑：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 配对第二步：换取本设备独立凭据（服务端默认只授予「监视」）。 */
+    public static PairResult pair(String base, String code, String name, String platform) {
+        PairResult result = new PairResult();
+        String b = normalizeBase(base);
+        if (b.isEmpty()) {
+            result.error = "请填写电脑地址";
+            return result;
+        }
+        HttpURLConnection c = null;
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("code", code == null ? "" : code.trim());
+            payload.put("name", name == null ? "Android" : name);
+            payload.put("platform", platform == null ? "Android" : platform);
+            byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            c = (HttpURLConnection) new URL(b + "/api/pair").openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(10000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setFixedLengthStreamingMode(bytes.length);
+            try (java.io.OutputStream out = c.getOutputStream()) {
+                out.write(bytes);
+            }
+            int status = c.getResponseCode();
+            InputStream stream = status >= 400 ? c.getErrorStream() : c.getInputStream();
+            String body = stream == null ? "" : readAll(stream);
+            JSONObject obj = new JSONObject(body);
+            result.ok = status == 200 && obj.optBoolean("ok", false);
+            result.error = obj.optString("error", "");
+            result.code = obj.optString("code", "");
+            result.serverName = obj.optString("serverName", "");
+            result.deviceId = obj.optString("deviceId", "");
+            result.deviceToken = obj.optString("deviceToken", "");
+            result.role = obj.optString("role", "watch");
+            if (result.ok && result.deviceToken.isEmpty()) {
+                result.ok = false;
+                result.error = "电脑端没有返回设备凭据";
+            }
+            if (!result.ok && result.error.isEmpty()) result.error = "配对失败（HTTP " + status + "）";
+            return result;
+        } catch (Exception e) {
+            result.ok = false;
+            result.error = "配对失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 会话结束事件游标：since < 0 只取基线（首次配对不补发历史）。 */
+    public static EventsResult fetchEvents(String base, String token, long since) {
+        EventsResult result = new EventsResult();
+        if (base == null || base.isEmpty()) {
             result.error = "未配置电脑地址";
             return result;
         }
-        String lastError = "连不上电脑";
-        for (String base : servers) {
-            HttpURLConnection c = null;
-            try {
-                c = (HttpURLConnection) new URL(base + "/api/mobile/send").openConnection();
-                c.setConnectTimeout(4000);
-                c.setReadTimeout(15000);
-                c.setRequestMethod("POST");
-                c.setDoOutput(true);
-                c.setRequestProperty("Authorization", "Bearer " + token);
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                JSONObject payload = new JSONObject();
-                payload.put("source", source == null ? "dsh" : source);
-                payload.put("sessionId", sessionId == null ? "" : sessionId);
-                payload.put("text", text == null ? "" : text);
-                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-                c.setFixedLengthStreamingMode(bytes.length);
-                try (java.io.OutputStream out = c.getOutputStream()) {
-                    out.write(bytes);
-                }
-                int code = c.getResponseCode();
-                InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
-                String body = stream == null ? "" : readAll(stream);
-                if (code >= 200 && code < 300) {
-                    JSONObject obj = new JSONObject(body);
-                    result.ok = obj.optBoolean("ok", false);
-                    result.accepted = obj.optBoolean("accepted", false);
-                    result.error = obj.optString("error", "");
-                    result.code = obj.optString("code", "");
-                    if (result.ok) return result;
-                    lastError = result.error.isEmpty() ? "发送失败" : result.error;
-                    continue;
-                }
-                // 4xx/409 is a real refusal from the target computer; do not
-                // retry against a second address and risk duplicate delivery.
-                if (code == 400 || code == 401 || code == 409) {
-                    try {
-                        JSONObject obj = new JSONObject(body);
-                        result.error = obj.optString("error", "发送失败");
-                        result.code = obj.optString("code", "");
-                    } catch (Exception ignored) {
-                        result.error = "发送失败（HTTP " + code + "）";
-                    }
-                    return result;
-                }
-                lastError = "HTTP " + code + " · " + base;
-            } catch (Exception e) {
-                String msg = e.getMessage();
-                lastError = (msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg) + " · " + base;
-            } finally {
-                if (c != null) c.disconnect();
+        HttpURLConnection c = null;
+        try {
+            String q = since < 0 ? "/api/mobile/events?since=baseline" : "/api/mobile/events?since=" + since;
+            c = (HttpURLConnection) new URL(base + q).openConnection();
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(6000);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("Authorization", "Bearer " + token);
+            int status = c.getResponseCode();
+            if (status != 200) {
+                result.error = "HTTP " + status;
+                return result;
             }
+            JSONObject obj = new JSONObject(readAll(c.getInputStream()));
+            result.ok = obj.optBoolean("ok", false);
+            result.baseline = obj.optBoolean("baseline", false);
+            result.latestId = obj.optLong("latestId", 0);
+            result.error = obj.optString("error", "");
+            JSONArray arr = obj.optJSONArray("items");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    EventItem it = new EventItem();
+                    it.id = o.optLong("id", 0);
+                    it.source = o.optString("source", "dsh");
+                    it.sessionId = o.optString("sessionId", "");
+                    it.title = o.optString("title", "未命名会话");
+                    it.workspace = o.optString("workspace", "");
+                    it.endedAt = o.optLong("endedAt", 0);
+                    if (o.has("durationMs") && !o.isNull("durationMs")) {
+                        it.hasDuration = true;
+                        it.durationMs = o.optLong("durationMs", 0);
+                    }
+                    it.reason = o.optString("reason", "completed");
+                    result.items.add(it);
+                }
+            }
+            return result;
+        } catch (Exception e) {
+            result.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            return result;
+        } finally {
+            if (c != null) c.disconnect();
         }
-        result.error = lastError;
-        return result;
     }
 
     private static String readAll(InputStream in) throws Exception {

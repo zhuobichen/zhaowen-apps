@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="20dp"
+    android:paddingTop="6dp"
+    android:paddingEnd="20dp"
+    android:paddingBottom="4dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:lineSpacingExtra="2dp"
+        android:text="先在电脑窗口 设置 → 手机 App 配对 生成一次性配对码（2 分钟内有效）。手机和电脑在同一 Wi-Fi，或都开着 Tailscale 时，可以在外面连回电脑。"
+        android:textColor="@color/ink2"
+        android:textSize="12sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:text="电脑地址（如 100.x.x.x:47810 或 http://192.168.x.x:47810）"
+        android:textColor="@color/ink"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <EditText
+        android:id="@+id/editPairUrl"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_input"
+        android:fontFamily="monospace"
+        android:hint="http://100.x.x.x:47810"
+        android:inputType="textUri|textNoSuggestions"
+        android:maxLines="1"
+        android:padding="10dp"
+        android:textColor="@color/ink"
+        android:textColorHint="@color/ink3"
+        android:textSize="13sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:text="一次性配对码（6 位数字）"
+        android:textColor="@color/ink"
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
+    <EditText
+        android:id="@+id/editPairCode"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_input"
+        android:fontFamily="monospace"
+        android:hint="000000"
+        android:inputType="number"
+        android:maxLength="6"
+        android:padding="10dp"
+        android:textColor="@color/ink"
+        android:textColorHint="@color/ink3"
+        android:textSize="16sp" />
+</LinearLayout>

@@ -122,7 +122,8 @@ export function createBridgeHandler(ctx, token) {
       sendJson(res, 400, { ok: false, code: 'TEXT_TOO_LONG', error: `消息过长（最多 ${MAX_TEXT} 字）` })
       return
     }
-    const requestId = randomUUID()
+    const providedId = typeof body.requestId === 'string' ? body.requestId.trim() : ''
+    const requestId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,120}$/.test(providedId) ? providedId : randomUUID()
     try {
       await ctx.sessionController.prompt(
         { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }] },
@@ -130,9 +131,11 @@ export function createBridgeHandler(ctx, token) {
       )
       sendJson(res, 200, { ok: true, accepted: true, sessionId, messageId: requestId })
     } catch (error) {
-      sendJson(res, 400, {
+      // 桥侧等待超时/中断：投递结果未知，明确标记，调用方不得据此自动重发
+      const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+      sendJson(res, timedOut ? 504 : 400, {
         ok: false,
-        code: error && error.code ? error.code : 'PROMPT_FAILED',
+        code: timedOut ? 'UNKNOWN_DELIVERY' : (error && error.code ? error.code : 'PROMPT_FAILED'),
         error: error && error.message ? error.message : String(error),
       })
     }

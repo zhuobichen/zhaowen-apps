@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -17,9 +18,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URL;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * 前台服务：定时向电脑端拉取精简快照，发现新的 turn/end 就发本地通知。
@@ -133,7 +132,7 @@ public class MonitorService extends Service {
         prefs.setLastOkAt(now);
         prefs.setActiveServer(snap.server);
         prefs.setLastSnapshot(toJson(snap, now));
-        checkCompletions(snap);
+        checkEvents(snap);
         updateOngoing("运行中 " + snap.running.size() + " · " + hostOf(snap.server));
     }
 
@@ -152,6 +151,11 @@ public class MonitorService extends Service {
             root.put("updatedAt", snap.updatedAt);
             root.put("server", snap.server);
             root.put("fetchedAt", now);
+            JSONObject scan = new JSONObject();
+            scan.put("ok", snap.scanOk);
+            scan.put("lastSuccessAt", snap.scanLastSuccessAt > 0 ? snap.scanLastSuccessAt : now);
+            scan.put("error", snap.scanError == null ? "" : snap.scanError);
+            root.put("scan", scan);
             JSONArray run = new JSONArray();
             for (DshApi.Item it : snap.running) {
                 JSONObject o = new JSONObject();
@@ -159,6 +163,7 @@ public class MonitorService extends Service {
                 o.put("sessionId", it.sessionId);
                 o.put("title", it.title);
                 o.put("workspace", it.workspace);
+                o.put("workspaceId", it.workspaceId);
                 o.put("runningSince", it.runningSince);
                 o.put("lastActivityAt", it.lastActivityAt);
                 o.put("quietMs", it.quietMs);
@@ -171,6 +176,7 @@ public class MonitorService extends Service {
                 o.put("sessionId", it.sessionId);
                 o.put("title", it.title);
                 o.put("workspace", it.workspace);
+                o.put("workspaceId", it.workspaceId);
                 o.put("reason", it.reason);
                 o.put("endedAt", it.endedAt);
                 if (it.hasDuration) o.put("durationMs", it.durationMs);
@@ -184,6 +190,7 @@ public class MonitorService extends Service {
                 o.put("sessionId", it.sessionId);
                 o.put("title", it.title);
                 o.put("workspace", it.workspace);
+                o.put("workspaceId", it.workspaceId);
                 o.put("status", it.status);
                 o.put("runningSince", it.runningSince);
                 o.put("lastActivityAt", it.lastActivityAt);
@@ -203,6 +210,7 @@ public class MonitorService extends Service {
                 o.put("parentId", it.parentId);
                 o.put("title", it.title);
                 o.put("workspace", it.workspace);
+                o.put("workspaceId", it.workspaceId);
                 o.put("running", it.running);
                 o.put("runningSince", it.runningSince);
                 o.put("lastActivityAt", it.lastActivityAt);
@@ -219,33 +227,39 @@ public class MonitorService extends Service {
         }
     }
 
-    private void checkCompletions(DshApi.Snapshot snap) {
-        Set<String> seen = prefs.seen();
-        if (!prefs.baselineReady()) {
-            for (DshApi.Item it : snap.completed) seen.add(DshApi.completionKey(it));
-            prefs.setSeen(seen);
-            prefs.setBaselineReady(true);
+    /** 通过服务端结束事件游标补收通知：断线重连不会漏，首次配对只建基线。 */
+    private void checkEvents(DshApi.Snapshot snap) {
+        long cursor = prefs.lastEventId();
+        DshApi.EventsResult ev = DshApi.fetchEvents(snap.server, prefs.token(), cursor);
+        if (!ev.ok) return;
+        if (cursor < 0 || ev.baseline) {
+            prefs.setLastEventId(ev.latestId);
             return;
         }
-        boolean changed = false;
-        for (DshApi.Item it : snap.completed) {
-            String key = DshApi.completionKey(it);
-            if (seen.contains(key)) continue;
-            seen.add(key);
-            changed = true;
-            notifyCompleted(it);
+        if (ev.items.isEmpty()) {
+            if (ev.latestId > cursor) prefs.setLastEventId(ev.latestId);
+            return;
         }
-        if (changed) {
-            if (seen.size() > 400) {
-                Set<String> trimmed = new HashSet<>();
-                for (DshApi.Item it : snap.completed) trimmed.add(DshApi.completionKey(it));
-                seen = trimmed;
-            }
-            prefs.setSeen(seen);
+        if (ev.items.size() > 3) {
+            notifySummary(ev.items);
+        } else {
+            for (DshApi.EventItem it : ev.items) notifyCompleted(it);
         }
+        prefs.setLastEventId(Math.max(ev.latestId, cursor));
     }
 
-    private void notifyCompleted(DshApi.Item it) {
+    private PendingIntent detailIntent(DshApi.EventItem it, int requestCode) {
+        Intent open = new Intent(this, SessionDetailActivity.class);
+        open.putExtra(SessionDetailActivity.EXTRA_SOURCE, it.source);
+        open.putExtra(SessionDetailActivity.EXTRA_SESSION_ID, it.sessionId);
+        open.putExtra(SessionDetailActivity.EXTRA_TITLE, it.title);
+        open.putExtra(SessionDetailActivity.EXTRA_WORKSPACE, it.workspace);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        open.setData(Uri.parse("dsm://session/" + it.source + "/" + it.sessionId + "/" + it.id));
+        return PendingIntent.getActivity(this, requestCode, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private void notifyCompleted(DshApi.EventItem it) {
         String sourceTag = "codex".equals(it.source) ? "[Codex] " : "";
         String title = sourceTag + DshApi.kindLabel(it.reason) + " · " + it.title;
         StringBuilder body = new StringBuilder();
@@ -255,9 +269,6 @@ public class MonitorService extends Service {
             body.append("用时 ").append(DshApi.formatDuration(it.durationMs));
         }
         if (body.length() == 0) body.append(it.title);
-        Intent open = new Intent(this, MainActivity.class);
-        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification n = new NotificationCompat.Builder(this, CHANNEL_DONE)
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle(title)
@@ -265,10 +276,42 @@ public class MonitorService extends Service {
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
+                .setContentIntent(detailIntent(it, (int) (it.id % 1000000)))
+                .build();
+        try {
+            nm.notify((int) (it.id % 1000000) + 100, n);
+        } catch (SecurityException e) {
+            /* 通知权限没开 */
+        }
+    }
+
+    /** 一次补到多条结束事件时合并成一条摘要通知，点开进列表。 */
+    private void notifySummary(List<DshApi.EventItem> items) {
+        String title = items.size() + " 个会话已结束";
+        StringBuilder body = new StringBuilder();
+        NotificationCompat.InboxStyle style = new NotificationCompat.InboxStyle();
+        for (int i = 0; i < items.size() && i < 6; i++) {
+            DshApi.EventItem it = items.get(i);
+            String line = DshApi.sourceLabel(it.source) + " · " + DshApi.kindLabel(it.reason) + " · " + it.title;
+            if (i > 0) body.append("\n");
+            body.append(line);
+            style.addLine(line);
+        }
+        if (items.size() > 6) style.setSummaryText("共 " + items.size() + " 个会话");
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 9001, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new NotificationCompat.Builder(this, CHANNEL_DONE)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle(title)
+                .setContentText(body.toString())
+                .setStyle(style)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build();
         try {
-            nm.notify(DshApi.completionKey(it).hashCode(), n);
+            nm.notify(9001, n);
         } catch (SecurityException e) {
             /* 通知权限没开 */
         }

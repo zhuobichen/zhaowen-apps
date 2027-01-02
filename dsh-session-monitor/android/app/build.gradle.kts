@@ -1,15 +1,9 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
 }
 
-// 个人默认配对信息：放在仓库外的 local.defaults.properties（已 gitignore），不进版本库。
-// 打包时把电脑地址与只读令牌编进 BuildConfig；公共构建没有这个文件就是空白，首次在 App 里填。
-val localDefaults = Properties().apply {
-    val f = rootProject.file("local.defaults.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
-}
+// 公开构建不读取任何本机配对文件：默认地址与令牌恒为空。
+// 首次启动必须由用户输入电脑地址与电脑端生成的一次性配对码。
 
 fun javaString(value: String?): String {
     val v = value ?: ""
@@ -25,11 +19,11 @@ android {
         applicationId = "com.zhaowen.dshmonitor"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.2.1"
+        versionCode = 6
+        versionName = "0.4.0"
 
-        buildConfigField("String", "DEFAULT_SERVERS", javaString(localDefaults.getProperty("servers")))
-        buildConfigField("String", "DEFAULT_TOKEN", javaString(localDefaults.getProperty("token")))
+        buildConfigField("String", "DEFAULT_SERVERS", "\"\"")
+        buildConfigField("String", "DEFAULT_TOKEN", "\"\"")
     }
 
     signingConfigs {

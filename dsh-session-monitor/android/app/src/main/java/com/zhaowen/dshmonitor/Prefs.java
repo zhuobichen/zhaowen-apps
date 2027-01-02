@@ -20,8 +20,90 @@ public class Prefs {
         return sp.getString("servers", BuildConfig.DEFAULT_SERVERS);
     }
 
+    /** 访问凭据：新配对使用每台设备独立的 deviceToken；旧版单令牌仅作升级兼容。 */
     public String token() {
+        String device = sp.getString("deviceToken", "");
+        if (device != null && !device.isEmpty()) return device;
         return sp.getString("token", BuildConfig.DEFAULT_TOKEN);
+    }
+
+    public boolean isPaired() {
+        String device = sp.getString("deviceToken", "");
+        return device != null && !device.isEmpty();
+    }
+
+    public String deviceToken() {
+        return sp.getString("deviceToken", "");
+    }
+
+    public String deviceId() {
+        return sp.getString("deviceId", "");
+    }
+
+    public String deviceName() {
+        return sp.getString("deviceName", "");
+    }
+
+    public String serverName() {
+        return sp.getString("serverName", "");
+    }
+
+    public String deviceRole() {
+        return sp.getString("deviceRole", "watch");
+    }
+
+    public void savePairing(String url, String serverName, String deviceToken, String deviceId, String role, String deviceName) {
+        sp.edit()
+                .putString("servers", url == null ? "" : url.trim())
+                .putString("activeServer", url == null ? "" : url.trim())
+                .putString("deviceToken", deviceToken == null ? "" : deviceToken)
+                .putString("deviceId", deviceId == null ? "" : deviceId)
+                .putString("serverName", serverName == null ? "" : serverName)
+                .putString("deviceRole", role == null ? "watch" : role)
+                .putString("deviceName", deviceName == null ? "" : deviceName)
+                .putString("token", "")
+                .putString("lastError", "")
+                .putString("lastSnapshot", "")
+                .putLong("lastOkAt", 0)
+                .putLong("lastEventId", -1)
+                .putBoolean("baselineReady", false)
+                .putStringSet("seenCompletions", new HashSet<String>())
+                .apply();
+    }
+
+    public void clearPairing() {
+        sp.edit()
+                .remove("deviceToken")
+                .remove("deviceId")
+                .remove("serverName")
+                .remove("deviceRole")
+                .remove("deviceName")
+                .putString("servers", "")
+                .putString("token", "")
+                .putString("activeServer", "")
+                .putString("lastSnapshot", "")
+                .putString("lastError", "")
+                .putLong("lastOkAt", 0)
+                .putLong("lastEventId", -1)
+                .putBoolean("baselineReady", false)
+                .putStringSet("seenCompletions", new HashSet<String>())
+                .apply();
+    }
+
+    public long lastEventId() {
+        return sp.getLong("lastEventId", -1);
+    }
+
+    public void setLastEventId(long id) {
+        sp.edit().putLong("lastEventId", id).apply();
+    }
+
+    public Set<String> collapsedGroups() {
+        return new HashSet<>(sp.getStringSet("collapsedGroups", new HashSet<String>()));
+    }
+
+    public void setCollapsedGroups(Set<String> groups) {
+        sp.edit().putStringSet("collapsedGroups", new HashSet<>(groups)).apply();
     }
 
     public void save(String servers, String token) {

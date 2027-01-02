@@ -16,9 +16,9 @@
           <p>DSH / Codex · 完成提醒</p>
         </div>
       </div>
-      <div id="state-pill" class="pill idle" title="当前运行中的会话数">
+      <div id="state-pill" class="pill idle" title="同步状态" role="status">
         <span class="pill-dot"></span>
-        <span id="state-pill-text">全部空闲</span>
+        <span id="state-pill-text">正在读取…</span>
       </div>
     </header>
 
@@ -29,6 +29,14 @@
       </div>
 
       <main id="main">
+        <div id="stale-bar" class="stale-bar" hidden role="alert">
+          <span id="stale-text"></span>
+          <button id="btn-reconnect" class="btn small">重新连接</button>
+        </div>
+        <div class="list-tools">
+          <input id="search-input" class="search-input" type="search" placeholder="搜索标题或工作区…" aria-label="搜索会话" />
+          <label class="filter-check"><input id="chk-abnormal" type="checkbox" /> 只看异常</label>
+        </div>
         <div id="banner" class="banner" hidden>
           <div class="banner-title" id="banner-title">还没有找到 DSH 会话目录</div>
           <div class="banner-text" id="banner-text">请选择 DSH 数据目录（DSH_HOME，或它下面的 sessions 目录）。</div>
@@ -47,7 +55,7 @@
 
         <section class="panel" aria-labelledby="h-done">
           <div class="panel-head">
-            <h2 id="h-done">全部会话</h2>
+            <h2 id="h-done">其他会话</h2>
             <span class="count" id="done-count">0</span>
           </div>
           <div id="done-list" class="list"></div>
@@ -82,6 +90,7 @@
       <main id="detail-scroll" class="detail-scroll">
         <div id="detail-messages" class="detail-messages"></div>
       </main>
+      <button id="detail-new-hint" class="new-hint" hidden>有新消息 · 查看最新</button>
       <div class="composer">
         <textarea id="detail-input" class="composer-input" rows="1" placeholder="发消息给这个会话…"></textarea>
         <button id="detail-send" class="btn send-btn">发送</button>
@@ -118,6 +127,14 @@
           <div class="setting-value mono wrap" id="pairing-info">—</div>
         </div>
       </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">一次性配对码</div>
+          <div class="setting-value" id="pairing-code-info">点右侧生成；2 分钟内有效，用后即失效</div>
+        </div>
+        <button id="btn-pair-code" class="btn small">生成配对码</button>
+      </div>
+      <div id="device-list" class="device-list"></div>
       <div class="setting-row">
         <div class="setting-info">
           <div class="setting-label">开机启动</div>

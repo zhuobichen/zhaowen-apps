@@ -8,10 +8,30 @@ import { CodexScanner } from './codex.js'
 const dshScanner = workerData.sessionsRoot ? new SessionScanner({ sessionsRoot: workerData.sessionsRoot }) : null
 const codexScanner = new CodexScanner({ rootDir: workerData.codexRoot })
 
+let lastDsh = { snapshot: emptySnapshot(null, 'NO_ROOT'), completions: [] }
+let lastCodex = { snapshot: { updatedAt: 0, codexRoot: workerData.codexRoot || '', running: [], completed: [], all: [], subagents: [] }, completions: [] }
+
 function tick() {
   try {
-    const dsh = dshScanner ? dshScanner.scan() : { snapshot: emptySnapshot(null, 'NO_ROOT'), completions: [] }
-    const codex = codexScanner.scan()
+    const errors = []
+    let dsh = lastDsh
+    let codex = lastCodex
+    if (dshScanner) {
+      try {
+        dsh = dshScanner.scan()
+        lastDsh = dsh
+      } catch (error) {
+        errors.push('DSH: ' + (error && error.message ? error.message : String(error)))
+      }
+    }
+    if (codexScanner) {
+      try {
+        codex = codexScanner.scan()
+        lastCodex = codex
+      } catch (error) {
+        errors.push('Codex: ' + (error && error.message ? error.message : String(error)))
+      }
+    }
     const running = [...dsh.snapshot.running, ...codex.snapshot.running]
       .sort((a, b) => (a.runningSince || 0) - (b.runningSince || 0))
     const completed = [...dsh.snapshot.completed, ...codex.snapshot.completed]
@@ -31,6 +51,7 @@ function tick() {
       completed,
       all,
       subagents,
+      scan: { ok: errors.length === 0, error: errors.join('; '), at: Date.now() },
     }
     const completions = [...dsh.completions, ...codex.completions]
     parentPort.postMessage({ type: 'scan', snapshot, completions })

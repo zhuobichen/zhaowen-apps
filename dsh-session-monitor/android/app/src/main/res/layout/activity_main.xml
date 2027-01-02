@@ -47,7 +47,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="1dp"
-                android:text="只读监视 · 完成提醒"
+                android:text="分区查看 · 同步状态 · 完成提醒"
                 android:textColor="@color/ink3"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -77,7 +77,7 @@
         <TextView
             android:id="@+id/tabDsh"
             android:layout_width="0dp"
-            android:layout_height="32dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="@drawable/bg_pill_active"
             android:clickable="true"
@@ -91,7 +91,7 @@
         <TextView
             android:id="@+id/tabCodex"
             android:layout_width="0dp"
-            android:layout_height="32dp"
+            android:layout_height="48dp"
             android:layout_marginStart="8dp"
             android:layout_weight="1"
             android:background="@drawable/bg_pill_idle"
@@ -102,6 +102,42 @@
             android:textColor="@color/ink2"
             android:textSize="13sp"
             android:textStyle="bold" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="4dp">
+
+        <EditText
+            android:id="@+id/searchInput"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_input"
+            android:hint="搜索标题或工作区…"
+            android:imeOptions="actionSearch"
+            android:inputType="text"
+            android:maxLines="1"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:textColor="@color/ink"
+            android:textColorHint="@color/ink3"
+            android:textSize="13sp" />
+
+        <CheckBox
+            android:id="@+id/chkAbnormal"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginStart="6dp"
+            android:text="只看异常"
+            android:textColor="@color/ink2"
+            android:textSize="12.5sp" />
     </LinearLayout>
 
     <ScrollView
@@ -222,7 +258,7 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:letterSpacing="0.08"
-                            android:text="全部会话"
+                            android:text="其他会话"
                             android:textColor="@color/ink2"
                             android:textSize="12sp"
                             android:textStyle="bold" />

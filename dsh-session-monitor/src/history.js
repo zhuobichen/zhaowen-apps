@@ -63,7 +63,7 @@ export function findDshSessionFile(sessionsRoot, sessionId) {
   return null
 }
 
-function findCodexFile(rootDir, sessionId) {
+export function findCodexFile(rootDir, sessionId) {
   const safe = String(sessionId || '')
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}$/.test(safe)) return null
   const files = listCodexFiles(rootDir)
@@ -361,7 +361,7 @@ export function dshDialogFromEvent(ev) {
     if (source && source.kind !== 'user') return null
     const text = dshTextFromBlocks(data.content ?? data.message?.content)
     if (!text) return null
-    return { role: 'user', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}`, msgId: typeof data.id === 'string' ? data.id : null }
+    return { role: 'user', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}`, msgId: typeof data.id === 'string' ? data.id : null, rpcId: source && typeof source.rpcId === 'string' ? source.rpcId : null }
   }
   if (ev.type === 'assistant/message') {
     // 被替换/压缩的 assistant 表面消息不属于当前 WebUI 对话
@@ -370,7 +370,7 @@ export function dshDialogFromEvent(ev) {
     const text = dshTextFromBlocks(message.content)
     if (!text) return null
     const messageId = typeof data.id === 'string' ? data.id : (typeof message.id === 'string' ? message.id : null)
-    return { role: 'assistant', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}`, msgId: messageId }
+    return { role: 'assistant', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}`, msgId: messageId, rpcId: null }
   }
   return null
 }
@@ -501,18 +501,31 @@ export function readCodexHistory({ codexRoot, sessionId, limit, before } = {}) {
       read += n
     }
     fs.closeSync(fd)
-    let text = buf.subarray(0, read).toString('utf8')
+    const head = buf.subarray(0, read)
+    let text
+    let base
     if (start > 0) {
-      const nl = text.indexOf('\n')
-      text = nl >= 0 ? text.slice(nl + 1) : ''
+      // 跳过尾部窗口开头半行；游标用绝对字节偏移，追加/截断后同一条消息的编号不变
+      const nlByte = head.indexOf(0x0a)
+      if (nlByte >= 0) {
+        text = head.subarray(nlByte + 1).toString('utf8')
+        base = start + nlByte + 1
+      } else {
+        text = ''
+        base = size
+      }
+    } else {
+      text = head.toString('utf8')
+      base = 0
     }
     const messages = []
     const records = []
     let title = ''
-    let lineNo = 0
+    let byteOffset = base
     for (const raw of text.split('\n')) {
+      const lineStart = byteOffset
+      byteOffset += Buffer.byteLength(raw, 'utf8') + 1
       if (!raw.trim()) continue
-      lineNo++
       let record
       try {
         record = JSON.parse(raw)
@@ -526,14 +539,36 @@ export function readCodexHistory({ codexRoot, sessionId, limit, before } = {}) {
       const msg = codexDialogFromRecord(record)
       if (msg) {
         if (!title && msg.role === 'user') title = msg.text.replace(/\s+/g, ' ').slice(0, 60)
-        messages.push({ role: msg.role, text: msg.text.slice(0, MAX_MESSAGE_CHARS), at: msg.at, seq: lineNo, id: 'codex:' + lineNo, msgId: msg.msgId || null })
+        const stableId = msg.msgId ? `codex:${msg.msgId}` : `codex:off:${lineStart}`
+        messages.push({
+          role: msg.role,
+          text: msg.text.slice(0, MAX_MESSAGE_CHARS),
+          at: msg.at,
+          seq: lineStart,
+          id: stableId,
+          msgId: msg.msgId || null,
+          rpcId: null,
+        })
       }
     }
     const cutoff = Number.isFinite(Number(before)) && before !== null && before !== '' ? Number(before) : Infinity
     const candidates = messages.filter((m) => m.seq < cutoff)
     const bounded = candidates.slice(-clampLimit(limit))
     const progress = codexProgressFromRecords(records.slice(-800))
-    return { ok: true, source: 'codex', sessionId, messages: bounded, pending: [], progress, title, workspace: '', total: messages.length, hasMore: candidates.length > bounded.length, oldestSeq: bounded.length ? bounded[0].seq : null, truncated: start > 0 }
+    return {
+      ok: true,
+      source: 'codex',
+      sessionId,
+      messages: bounded,
+      pending: [],
+      progress,
+      title,
+      workspace: '',
+      total: messages.length,
+      hasMore: candidates.length > bounded.length,
+      oldestSeq: bounded.length ? bounded[0].seq : null,
+      truncated: start > 0,
+    }
   } catch (error) {
     return { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }
   }

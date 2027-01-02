@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="paper">#171310</color>
+    <color name="surface">#211B15</color>
+    <color name="surface2">#2A231B</color>
+    <color name="ink">#EFE7D9</color>
+    <color name="ink2">#A99C8B</color>
+    <color name="ink3">#BEB2A2</color>
+    <color name="hairline">#352D24</color>
+    <color name="accent">#E08A5C</color>
+    <color name="accentSoft">#3A2A20</color>
+    <color name="accentInk">#F0A97F</color>
+    <color name="teal">#7FB8A8</color>
+    <color name="ok">#7FBF8E</color>
+    <color name="warn">#D9A94E</color>
+    <color name="warnSoft">#342B1A</color>
+    <color name="bad">#D97F72</color>
+</resources>

@@ -3,6 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:baselineAligned="false"
+    android:minHeight="48dp"
     android:orientation="horizontal"
     android:paddingStart="14dp"
     android:paddingTop="9dp"
@@ -39,7 +40,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:ellipsize="end"
-            android:singleLine="true"
+            android:maxLines="3"
             android:textColor="@color/ink2"
             android:textSize="12sp" />
     </LinearLayout>

@@ -22,11 +22,11 @@ const api = {
       + (before > 0 ? `&before=${before}` : '')
     return jsonFetch(q)
   },
-  sendMessage: async (source, sessionId, text) => {
+  sendMessage: async (source, sessionId, text, clientRequestId) => {
     const res = await fetch('/api/mobile/send', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ source, sessionId, text }),
+      body: JSON.stringify({ source, sessionId, text, clientRequestId }),
     })
     let body = {}
     try {
@@ -38,6 +38,22 @@ const api = {
     if (!res.ok) return { ok: false, error: (body && body.error) || `HTTP ${res.status}`, code: (body && body.code) || '' }
     return body
   },
+  sendStatus: (source, sessionId, requestId) =>
+    jsonFetch(`/api/mobile/send-status?source=${encodeURIComponent(source)}&sessionId=${encodeURIComponent(sessionId)}&requestId=${encodeURIComponent(requestId)}`),
+  getDevices: () => jsonFetch('/api/devices'),
+  issuePairingCode: () => jsonFetch('/api/pairing/code', { method: 'POST' }),
+  setDeviceRole: (id, role) =>
+    jsonFetch('/api/devices/role', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id, role }),
+    }),
+  revokeDevice: (id) =>
+    jsonFetch('/api/devices/revoke', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id }),
+    }),
   chooseRoot: () => jsonFetch('/api/choose-root', { method: 'POST' }),
   openRoot: () => jsonFetch('/api/open-root', { method: 'POST' }),
   getPrefs: () => jsonFetch('/api/prefs'),
@@ -69,12 +85,91 @@ try {
 let detail = null
 let listSignature = ''
 const collapsedWorkspaces = new Set()
+const groupLimits = new Map()
+let searchQuery = ''
+let onlyAbnormal = false
+let lastOpenedRowKey = null
+let eventsSource = null
+let pairCodeTimer = null
+let pairCodeInfo = null
+const groupLimitDefault = 50
 let detailHistoryTimer = null
 let detailTickTimer = null
 let detailSignature = ''
 let settingsOpen = false
 const seenCompletions = new Set()
 let completionBaselineReady = false
+
+try {
+  const saved = JSON.parse(window.localStorage.getItem('dsm.collapsed.v1') || '[]')
+  if (Array.isArray(saved)) for (const key of saved) if (typeof key === 'string') collapsedWorkspaces.add(key)
+} catch {
+  /* ignore */
+}
+
+function saveCollapsed() {
+  try {
+    window.localStorage.setItem('dsm.collapsed.v1', JSON.stringify([...collapsedWorkspaces]))
+  } catch {
+    /* ignore */
+  }
+}
+
+function scanInfo() {
+  const scan = snapshot && snapshot.scan ? snapshot.scan : null
+  return {
+    ok: scan ? scan.ok !== false : true,
+    lastSuccessAt: scan && Number(scan.lastSuccessAt) ? Number(scan.lastSuccessAt) : 0,
+    error: scan && scan.error ? String(scan.error) : '',
+  }
+}
+
+const SYNC_STALE_MS = 15000
+
+function isStale() {
+  const scan = scanInfo()
+  return !scan.lastSuccessAt || Date.now() - scan.lastSuccessAt > SYNC_STALE_MS
+}
+
+function clockText(ts) {
+  const d = new Date(ts)
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function updateSyncUi() {
+  const pill = $('state-pill')
+  const pillText = $('state-pill-text')
+  if (!pill || !pillText) return
+  const scan = scanInfo()
+  const now = Date.now()
+  let text = '正在读取…'
+  let stale = false
+  if (!scan.lastSuccessAt) {
+    text = '正在读取…'
+    stale = Boolean(snapshot)
+  } else if (now - scan.lastSuccessAt > SYNC_STALE_MS) {
+    text = `数据停留在 ${clockText(scan.lastSuccessAt)}`
+    stale = true
+  } else {
+    text = `已同步 · ${clockText(scan.lastSuccessAt)}`
+  }
+  pill.classList.remove('idle', 'active')
+  pill.classList.add(stale ? 'stale' : 'active')
+  pillText.textContent = text
+  pill.title = stale
+    ? `超过 ${SYNC_STALE_MS / 1000} 秒没有新扫描（${scan.error || '电脑端扫描停滞'}）`
+    : '同步状态'
+  const bar = $('stale-bar')
+  if (bar) {
+    bar.hidden = !stale || !snapshot
+    if (!bar.hidden) {
+      $('stale-text').textContent = scan.lastSuccessAt
+        ? `数据停留在 ${clockText(scan.lastSuccessAt)}${scan.error ? `（${scan.error}）` : ''} · 已暂停发送，列表保持旧内容`
+        : '正在读取会话数据…'
+    }
+  }
+  updateComposerState()
+}
 
 /* ---------------- 格式化 ---------------- */
 
@@ -356,8 +451,27 @@ function childrenSuffix(meta, item) {
   }
 }
 
+function attachRowActivation(row, item) {
+  row.type = 'button'
+  row.dataset.key = `${item.source || 'dsh'}|${item.sessionId}`
+  row.setAttribute('aria-label', `${item.title || '未命名会话'}${item.workspace ? '，' + item.workspace : ''}`)
+  row.addEventListener('click', () => openDetail(item))
+}
+
+function isAbnormal(item) {
+  return item.status === 'completed' && item.reason && item.reason !== 'completed'
+}
+
+function matchesFilter(item) {
+  if (onlyAbnormal && !isAbnormal(item)) return false
+  if (!searchQuery) return true
+  const hay = `${item.title || ''} ${item.workspace || ''}`.toLowerCase()
+  return hay.includes(searchQuery)
+}
+
 function buildRunningRow(item) {
-  const row = el('div', 'row running-row clickable')
+  const row = el('button', 'row running-row clickable')
+  attachRowActivation(row, item)
   row.append(el('span', 'status-dot running'))
   const body = el('div', 'row-body')
   const title = el('div', 'row-title', item.title || '未命名会话')
@@ -370,24 +484,24 @@ function buildRunningRow(item) {
     meta.appendChild(ws)
     meta.appendChild(el('span', 'sep', '·'))
   }
+  const quiet = item.quietMs > 5 * 60 * 1000 || (item.lastActivityAt && Date.now() - item.lastActivityAt > 5 * 60 * 1000)
   const activity = el('span', 'last-activity mono')
   activity.dataset.activity = String(item.lastActivityAt || Date.now())
+  activity.textContent = `最后活动 ${formatRelative(Number(activity.dataset.activity), Date.now())}`
+  if (quiet) meta.appendChild(el('span', 'chip warn', '暂无更新'))
   meta.appendChild(activity)
   childrenSuffix(meta, item)
-  if (item.quietMs > 5 * 60 * 1000 || (item.lastActivityAt && Date.now() - item.lastActivityAt > 5 * 60 * 1000)) {
-    const chip = el('span', 'chip warn', '较久无新动静')
-    meta.appendChild(chip)
-  }
   body.appendChild(meta)
   const side = el('span', 'row-side')
   side.dataset.since = String(item.runningSince || item.lastActivityAt || Date.now())
+  side.textContent = formatClock(Math.max(0, Date.now() - Number(side.dataset.since)))
   row.append(body, side)
-  row.addEventListener('click', () => openDetail(item))
   return row
 }
 
 function buildSessionRow(item, hideWorkspace = false) {
-  const row = el('div', 'row done-row clickable')
+  const row = el('button', 'row done-row clickable')
+  attachRowActivation(row, item)
   const status = item.status || 'idle'
   const chipInfo = REASON_CHIP[item.reason]
   if (status === 'completed') {
@@ -416,6 +530,7 @@ function buildSessionRow(item, hideWorkspace = false) {
     sep()
     const relative = el('span', 'inline-mono mono')
     relative.dataset.endedAt = String(item.endedAt)
+    relative.textContent = `${formatRelative(Number(item.endedAt), Date.now())}完成`
     meta.appendChild(relative)
     if (item.durationMs !== null && item.durationMs !== undefined) {
       sep()
@@ -426,12 +541,12 @@ function buildSessionRow(item, hideWorkspace = false) {
     sep()
     const relative = el('span', 'mono')
     relative.dataset.activity = String(item.lastActivityAt)
+    relative.textContent = `最后活动 ${formatRelative(Number(item.lastActivityAt), Date.now())}`
     meta.appendChild(relative)
   }
   childrenSuffix(meta, item)
   body.appendChild(meta)
   row.appendChild(body)
-  row.addEventListener('click', () => openDetail(item))
   return row
 }
 
@@ -460,21 +575,20 @@ function sessionsFor(source) {
   return list.filter((s) => s.source === source)
 }
 
+function updateComposerState() {
+  const btn = $('detail-send')
+  if (!btn) return
+  const stale = isStale()
+  const blocked = stale || !!(detail && detail.sending)
+  btn.disabled = blocked
+  btn.title = stale ? '数据已过期，已暂停发送；请先重新连接' : ''
+  if (detail && !detail.sending) btn.textContent = stale ? '已暂停' : '发送'
+}
+
 function renderSnapshot(next) {
   if (!next) return
   snapshot = next
-  const runningAll = (next.running || [])
-  const pill = $('state-pill')
-  const pillText = $('state-pill-text')
-  if (runningAll.length > 0) {
-    pill.classList.remove('idle')
-    pill.classList.add('active')
-    pillText.textContent = `${runningAll.length} 个运行中`
-  } else {
-    pill.classList.remove('active')
-    pill.classList.add('idle')
-    pillText.textContent = '全部空闲'
-  }
+  updateSyncUi()
 
   const dshAll = sessionsFor('dsh')
   const codexAll = sessionsFor('codex')
@@ -499,14 +613,19 @@ function renderSnapshot(next) {
     $('settings-root').textContent = next.sessionsRoot
   }
 
-  const list = sessionsFor(activeSource)
-  // 最新的对话排前面
-  const running = list.filter((s) => s.status === 'running').sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
-  const others = list.filter((s) => s.status !== 'running').sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
+  const all = sessionsFor(activeSource)
+  const filtered = all.filter(matchesFilter)
+  // 最新的对话排前面；时间相同按稳定编号排序
+  const tie = (a, b) => String(a.sessionId || '').localeCompare(String(b.sessionId || ''))
+  const running = filtered.filter((s) => s.status === 'running')
+    .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0) || tie(a, b))
+  const others = filtered.filter((s) => s.status !== 'running')
+    .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0) || tie(a, b))
   $('running-count').textContent = String(running.length)
   $('done-count').textContent = String(others.length)
 
-  const sig = `${activeSource}|${collapsedWorkspaces.size}|` + list.map((s) => `${s.source}:${s.sessionId}:${s.status}:${s.lastActivityAt}:${s.endedAt || 0}:${s.reason || ''}:${s.title}:${s.workspace}:${s.childrenCount || 0}:${s.runningChildren || 0}:${s.runningSince || 0}`).join('\n')
+  const sig = `${activeSource}|${searchQuery}|${onlyAbnormal}|${[...collapsedWorkspaces].sort().join(',')}|${[...groupLimits.entries()].join(',')}|`
+    + all.map((s) => `${s.source}:${s.sessionId}:${s.status}:${s.lastActivityAt}:${s.endedAt || 0}:${s.reason || ''}:${s.title}:${s.workspace}:${s.workspaceId || ''}:${s.childrenCount || 0}:${s.runningChildren || 0}:${s.runningSince || 0}`).join('\n')
   if (sig === listSignature) {
     handleCompletions(next.completed || [])
     tick()
@@ -517,7 +636,7 @@ function renderSnapshot(next) {
   const runningList = $('running-list')
   runningList.replaceChildren()
   if (running.length === 0) {
-    runningList.appendChild(emptyState(['没有正在运行的会话。', '安静。完成时这里会弹一条通知。']))
+    runningList.appendChild(emptyState(all.some((s) => s.status === 'running') ? ['没有匹配的会话。'] : ['没有正在运行的会话。', '安静。完成时这里会弹一条通知。']))
   } else {
     for (const item of running) runningList.appendChild(buildRunningRow(item))
   }
@@ -525,42 +644,65 @@ function renderSnapshot(next) {
   const doneList = $('done-list')
   doneList.replaceChildren()
   if (others.length === 0) {
-    if (activeSource === 'codex') {
+    if (all.length > 0) {
+      doneList.appendChild(emptyState(['没有匹配的会话。']))
+    } else if (activeSource === 'codex') {
       doneList.appendChild(emptyState(['还没有检测到 Codex 会话。', 'Codex 产生会话后（~/.codex/sessions/*.jsonl）会自动出现在这里。']))
     } else {
       doneList.appendChild(emptyState(['暂无其它会话。']))
     }
   } else {
-    // 按工作区分组（组内按最新活动倒序，工作区按组内最新时间倒序）
+    // 按工作区稳定编号分组（组内按最新活动倒序，工作区按组内最新时间倒序）
     const groups = new Map()
     for (const item of others) {
-      const ws = item.workspace || '未分组'
-      if (!groups.has(ws)) groups.set(ws, [])
-      groups.get(ws).push(item)
+      const id = item.workspaceId || `name:${item.workspace || '未分组'}`
+      if (!groups.has(id)) groups.set(id, { id, name: item.workspace || '未分组', items: [] })
+      groups.get(id).items.push(item)
     }
-    const ordered = [...groups.entries()]
-      .map(([ws, items]) => {
-        items.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
-        return { ws, items, newest: items.length ? (items[0].lastActivityAt || 0) : 0 }
+    const searching = Boolean(searchQuery)
+    const ordered = [...groups.values()]
+      .map((group) => {
+        group.items.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0) || tie(a, b))
+        group.newest = group.items.length ? (group.items[0].lastActivityAt || 0) : 0
+        return group
       })
-      .sort((a, b) => b.newest - a.newest)
+      .sort((a, b) => b.newest - a.newest || String(a.name).localeCompare(String(b.name)) || String(a.id).localeCompare(String(b.id)))
     for (const group of ordered) {
-      const key = `${activeSource}:${group.ws}`
-      const collapsed = collapsedWorkspaces.has(key)
-      const head = el('div', 'ws-head')
+      const key = `${activeSource}:${group.id}`
+      const collapsed = !searching && collapsedWorkspaces.has(key)
+      const head = el('button', 'ws-head')
+      head.type = 'button'
+      head.setAttribute('aria-expanded', collapsed ? 'false' : 'true')
+      head.setAttribute('aria-label', `${group.name}，${group.items.length} 个会话，${collapsed ? '已折叠' : '已展开'}`)
       head.appendChild(el('span', 'ws-caret', collapsed ? '▸' : '▾'))
-      head.appendChild(el('span', 'ws-name', group.ws))
+      head.appendChild(el('span', 'ws-name', group.name))
       head.appendChild(el('span', 'ws-count', String(group.items.length)))
       head.addEventListener('click', () => {
         if (collapsedWorkspaces.has(key)) collapsedWorkspaces.delete(key)
         else collapsedWorkspaces.add(key)
+        saveCollapsed()
         listSignature = ''
         if (snapshot) renderSnapshot(snapshot)
       })
       doneList.appendChild(head)
       if (collapsed) continue
       const body = el('div', 'ws-body')
-      for (const item of group.items.slice(0, 200)) body.appendChild(buildSessionRow(item, true))
+      const limitKey = `${activeSource}:${group.id}`
+      const limit = searching ? group.items.length : (groupLimits.get(limitKey) || groupLimitDefault)
+      for (const item of group.items.slice(0, limit)) body.appendChild(buildSessionRow(item, true))
+      if (!searching && group.items.length > limit) {
+        const more = el('button', 'btn small more-btn')
+        more.type = 'button'
+        more.textContent = `显示更多（剩余 ${group.items.length - limit} 条）`
+        more.addEventListener('click', () => {
+          groupLimits.set(limitKey, limit + groupLimitDefault)
+          listSignature = ''
+          if (snapshot) renderSnapshot(snapshot)
+          const heads = doneList.querySelectorAll('.ws-head')
+          for (const node of heads) if (node.getAttribute('aria-label') && node.getAttribute('aria-label').startsWith(`${group.name}，`)) { node.focus(); break }
+        })
+        body.appendChild(more)
+      }
       doneList.appendChild(body)
     }
   }
@@ -571,24 +713,33 @@ function renderSnapshot(next) {
 
 /* ---------------- 详情视图 ---------------- */
 
+function stableKey(m) {
+  if (m.id) return m.id
+  if (m.msgId) return `${m.role}:${m.msgId}`
+  return `${m.role}:${m.seq}:${m.at}`
+}
+
 function openDetail(item) {
+  if (settingsOpen) setSettingsOpen(false)
+  lastOpenedRowKey = `${item.source || 'dsh'}|${item.sessionId}`
   detail = {
     source: item.source || 'dsh',
     sessionId: item.sessionId,
     title: item.title || '未命名会话',
     workspace: item.workspace || '',
-    latest: [],
-    older: [],
+    messages: new Map(),
+    maxSeq: 0,
     pending: [],
     progress: null,
     localEchoes: [],
-    latestHasMore: false,
-    olderLoaded: false,
-    olderHasMore: false,
+    reachedStart: false,
+    truncated: false,
     loading: false,
     loadingOlder: false,
     sending: false,
+    initialized: false,
     banner: '',
+    newHint: 0,
   }
   detailSignature = ''
   $('homeView').hidden = true
@@ -596,12 +747,14 @@ function openDetail(item) {
   $('detailView').removeAttribute('hidden')
   $('detail-banner').hidden = true
   $('detail-input').value = ''
+  $('detail-new-hint').hidden = true
   updateDetailHeader()
-  renderDetail(true)
+  updateComposerState()
+  renderDetail('bottom')
   loadDetailHistory()
   clearInterval(detailHistoryTimer)
   clearInterval(detailTickTimer)
-  detailHistoryTimer = setInterval(loadDetailHistory, 2000)
+  detailHistoryTimer = setInterval(() => loadDetailHistory(), 2000)
   detailTickTimer = setInterval(() => {
     if (detail) updateProgressUi()
   }, 1000)
@@ -615,6 +768,14 @@ function closeDetail() {
   detail = null
   $('detailView').hidden = true
   $('homeView').hidden = false
+  const row = lastOpenedRowKey
+    ? [...document.querySelectorAll('#running-list .row, #done-list .row')].find((node) => node.dataset.key === lastOpenedRowKey)
+    : null
+  if (row) row.focus()
+  else {
+    const tab = $(activeSource === 'codex' ? 'tab-codex' : 'tab-dsh')
+    if (tab) tab.focus()
+  }
 }
 
 function updateDetailHeader() {
@@ -622,77 +783,148 @@ function updateDetailHeader() {
   $('detail-title').textContent = detail.title || detail.sessionId
   const parts = [sourceLabel(detail.source)]
   if (detail.workspace) parts.push(detail.workspace)
-  parts.push('每 2 秒刷新进展')
+  parts.push(isStale() ? '同步已停滞' : '每 2 秒刷新进展')
   $('detail-subtitle').textContent = parts.join(' · ')
 }
 
-function mergedDetailMessages() {
-  const byId = new Map()
-  for (const m of detail.older) byId.set(m.id || `${m.seq}|${m.role}|${m.at}`, m)
-  for (const m of detail.latest) byId.set(m.id || `${m.seq}|${m.role}|${m.at}`, m)
-  const durable = [...byId.values()]
-  durable.sort((a, b) => (a.seq > 0 ? a.seq : a.at) - (b.seq > 0 ? b.seq : b.at))
-  const userTexts = new Set()
-  const durableMsgIds = new Set()
-  for (const m of durable) {
-    if (m.role === 'user') userTexts.add(String(m.text || '').trim())
-    if (m.msgId) durableMsgIds.add(m.msgId)
+function mergeMessages(current, list) {
+  for (const m of list) {
+    if (!m) continue
+    const key = stableKey(m)
+    const prev = current.messages.get(key)
+    const next = prev ? { ...prev, ...m, pending: false } : { ...m, pending: false }
+    current.messages.set(key, next)
+    const seq = Number(m.seq) || 0
+    if (seq > 0 && seq < Number.MAX_SAFE_INTEGER / 2 && seq > (current.maxSeq || 0)) current.maxSeq = seq
   }
-  const pendingOut = []
+}
+
+function minSeqOf(list) {
+  let min = 0
+  for (const m of list) {
+    const seq = Number(m.seq) || 0
+    if (seq > 0 && seq < Number.MAX_SAFE_INTEGER / 2 && (min === 0 || seq < min)) min = seq
+  }
+  return min
+}
+
+function reconcileEchoes(current) {
+  if (!current.localEchoes.length) return
+  const rpcIds = new Set()
+  const msgIds = new Set()
+  for (const m of current.messages.values()) {
+    if (m.rpcId) rpcIds.add(m.rpcId)
+    if (m.msgId) msgIds.add(m.msgId)
+  }
+  for (const p of current.pending) {
+    if (p.rpcId) rpcIds.add(p.rpcId)
+    if (p.msgId) msgIds.add(p.msgId)
+  }
+  current.localEchoes = current.localEchoes.filter((e) => !rpcIds.has(e.requestId) && !msgIds.has(e.requestId))
+}
+
+function mergedDetailMessages() {
+  const durable = [...detail.messages.values()].sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0) || (a.at || 0) - (b.at || 0))
+  const out = [...durable]
+  const msgIds = new Set()
+  const rpcIds = new Set()
+  for (const m of durable) {
+    if (m.msgId) msgIds.add(m.msgId)
+    if (m.rpcId) rpcIds.add(m.rpcId)
+  }
   for (const p of detail.pending) {
-    if (p.msgId && durableMsgIds.has(p.msgId)) continue
-    if (p.role === 'user') userTexts.add(String(p.text || '').trim())
-    pendingOut.push({ ...p, pending: true })
+    if ((p.msgId && msgIds.has(p.msgId)) || (p.rpcId && rpcIds.has(p.rpcId))) continue
+    out.push({ ...p, pending: true })
   }
   for (const e of detail.localEchoes) {
-    if (userTexts.has(e.text.trim())) continue
-    pendingOut.push({
+    if (rpcIds.has(e.requestId) || msgIds.has(e.requestId)) continue
+    out.push({
       role: 'user',
       text: e.text,
       at: e.at,
       seq: Number.MAX_SAFE_INTEGER,
-      id: `local:${e.at}`,
+      id: `local:${e.requestId}`,
       pending: true,
       local: true,
-      accepted: e.accepted,
+      echoState: e.state,
+      echoError: e.error || '',
+      requestId: e.requestId,
     })
   }
-  return [...durable, ...pendingOut]
+  return out
+}
+
+function scrollMetrics() {
+  const scroll = $('detail-scroll')
+  return { top: scroll.scrollTop, height: scroll.scrollHeight, client: scroll.clientHeight }
+}
+
+function atBottom(metrics) {
+  return metrics.height - metrics.top - metrics.client < 180
 }
 
 async function loadDetailHistory() {
   if (!detail || detail.loading) return
-  detail.loading = true
   const current = detail
+  current.loading = true
+  const metricsBefore = scrollMetrics()
+  const wasAtBottom = atBottom(metricsBefore)
+  const prevMaxSeq = current.initialized ? current.maxSeq : 0
+  const prevKeys = current.initialized ? new Set(current.messages.keys()) : new Set()
   try {
     const result = await api.fetchHistory(current.source, current.sessionId, 60, 0)
     if (detail !== current) return
-    if (result.ok) {
-      if (result.title) current.title = result.title
-      if (result.workspace) current.workspace = result.workspace
-      current.latest = result.messages || []
-      current.latestHasMore = Boolean(result.hasMore)
-      current.pending = result.pending || []
-      current.progress = result.progress || null
-      const userTexts = new Set()
-      for (const m of [...current.latest, ...current.older, ...current.pending]) {
-        if (m.role === 'user') userTexts.add(String(m.text || '').trim())
-      }
-      current.localEchoes = current.localEchoes.filter((e) => !userTexts.has(e.text.trim()))
-      if (current.olderLoaded && current.latest.length) {
-        const boundary = current.latest[0].seq > 0 ? current.latest[0].seq : Number.MAX_SAFE_INTEGER
-        current.older = current.older.filter((m) => m.seq > 0 && m.seq < boundary)
-      }
-      current.banner = ''
-      $('detail-banner').hidden = true
-      updateDetailHeader()
-      updateProgressUi()
-      renderDetail(false)
-    } else {
+    if (!result.ok) {
       current.banner = `历史对话读取失败：${result.error || '未知错误'}`
       $('detail-banner').hidden = false
       $('detail-banner').textContent = current.banner
+      return
     }
+    if (result.title) current.title = result.title
+    if (result.workspace) current.workspace = result.workspace
+    const latest = result.messages || []
+    let pageOldest = minSeqOf(latest)
+    mergeMessages(current, latest)
+    if (result.truncated) current.truncated = true
+    if (!result.hasMore) current.reachedStart = true
+    // 补缺口：上一轮已加载到 prevMaxSeq，新页最老一条若比它新，说明中间有新消息把旧消息挤出最新一页。
+    // 循环向前取，直到新页与已加载范围重叠或到达历史起点。
+    let bridged = !(prevMaxSeq > 0 && pageOldest > 0 && prevMaxSeq < pageOldest)
+    let hasMore = Boolean(result.hasMore)
+    let guard = 0
+    while (!bridged && hasMore && guard < 10) {
+      const page = await api.fetchHistory(current.source, current.sessionId, 60, pageOldest)
+      if (detail !== current) return
+      if (!page.ok) break
+      const msgs = page.messages || []
+      const oldest = minSeqOf(msgs)
+      mergeMessages(current, msgs)
+      if (page.truncated) current.truncated = true
+      if (!page.hasMore) {
+        current.reachedStart = true
+        hasMore = false
+      }
+      if (!oldest || oldest >= pageOldest) break
+      pageOldest = oldest
+      bridged = pageOldest <= prevMaxSeq
+      guard++
+    }
+    current.pending = result.pending || []
+    current.progress = result.progress || null
+    reconcileEchoes(current)
+    if (current.initialized && !wasAtBottom) {
+      let fresh = 0
+      for (const m of current.messages.values()) {
+        if (!prevKeys.has(stableKey(m)) && (Number(m.seq) || 0) > prevMaxSeq) fresh++
+      }
+      if (fresh > 0) current.newHint += fresh
+    }
+    current.initialized = true
+    current.banner = ''
+    $('detail-banner').hidden = true
+    updateDetailHeader()
+    updateProgressUi()
+    renderDetail(wasAtBottom ? 'bottom' : 'keep')
   } catch (error) {
     if (detail === current) {
       current.banner = `历史对话读取失败：${error && error.message ? error.message : error}`
@@ -706,28 +938,26 @@ async function loadDetailHistory() {
 
 async function loadDetailOlder() {
   if (!detail || detail.loadingOlder) return
-  const merged = mergedDetailMessages()
-  let oldestSeq = 0
-  for (const m of merged) {
-    if (m.seq > 0 && m.seq < Number.MAX_SAFE_INTEGER / 2) {
-      oldestSeq = m.seq
-      break
-    }
-  }
-  if (oldestSeq <= 0) return
   const current = detail
+  let oldestSeq = 0
+  for (const m of current.messages.values()) {
+    const seq = Number(m.seq) || 0
+    if (seq > 0 && seq < Number.MAX_SAFE_INTEGER / 2 && (oldestSeq === 0 || seq < oldestSeq)) oldestSeq = seq
+  }
+  if (oldestSeq <= 0 || current.reachedStart) return
   current.loadingOlder = true
   detailSignature = ''
-  renderDetail(false)
+  const before = scrollMetrics()
+  renderDetail('keep')
   try {
     const result = await api.fetchHistory(current.source, current.sessionId, 60, oldestSeq)
     if (detail !== current) return
     if (result.ok) {
-      current.olderLoaded = true
-      current.olderHasMore = Boolean(result.hasMore)
-      current.older = [...(result.messages || []), ...current.older]
+      mergeMessages(current, result.messages || [])
+      if (!result.hasMore) current.reachedStart = true
+      if (result.truncated) current.truncated = true
       updateProgressUi()
-      renderDetail(true)
+      renderDetail('preserve', before)
     } else {
       $('detail-banner').hidden = false
       $('detail-banner').textContent = `加载更早消息失败：${result.error || '未知错误'}`
@@ -737,29 +967,36 @@ async function loadDetailOlder() {
     $('detail-banner').textContent = `加载更早消息失败：${error && error.message ? error.message : error}`
   } finally {
     current.loadingOlder = false
+    if (detail === current) {
+      detailSignature = ''
+      renderDetail('keep')
+    }
   }
 }
 
-function hasOlderDetail() {
-  return detail.olderLoaded ? detail.olderHasMore : detail.latestHasMore
-}
-
-function renderDetail(scrollToTop) {
+function renderDetail(mode, beforeMetrics) {
   if (!detail) return
+  const scroll = $('detail-scroll')
+  const metricsBefore = beforeMetrics || scrollMetrics()
   const messages = mergedDetailMessages()
-  const moreOlder = hasOlderDetail()
-  let sig = `${moreOlder}|${detail.loadingOlder}|${detail.source}|${detail.sessionId}|${detail.banner}|`
-  for (const m of messages) sig += `${m.id || m.seq}|${m.role}|${m.pending ? 'P' : 'D'}|${m.accepted ? 'A' : ''}|${m.text}\n`
-  if (sig === detailSignature) return
+  const moreOlder = !detail.reachedStart && detail.messages.size > 0
+  let sig = `${moreOlder}|${detail.loadingOlder}|${detail.truncated}|${detail.source}|${detail.sessionId}|${detail.banner}|`
+  for (const m of messages) sig += `${m.id || m.seq}|${m.role}|${m.pending ? 'P' : 'D'}|${m.echoState || ''}|${m.echoError || ''}|${m.text}\n`
+  if (sig === detailSignature) {
+    if (mode === 'bottom') scroll.scrollTop = scroll.scrollHeight
+    else if (mode === 'preserve') scroll.scrollTop = metricsBefore.top + (scroll.scrollHeight - metricsBefore.height)
+    updateNewHint()
+    return
+  }
   detailSignature = sig
 
-  const scroll = $('detail-scroll')
-  const wasAtBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 180
   const container = $('detail-messages')
   container.replaceChildren()
 
+  if (detail.truncated) container.appendChild(el('div', 'history-note', '仅显示近期历史'))
   if (moreOlder) {
     const btn = el('button', 'btn small older-btn', detail.loadingOlder ? '加载中…' : '加载更早消息')
+    btn.type = 'button'
     btn.disabled = detail.loadingOlder
     btn.addEventListener('click', loadDetailOlder)
     container.appendChild(btn)
@@ -769,7 +1006,29 @@ function renderDetail(scrollToTop) {
   } else {
     for (const m of messages) container.appendChild(buildMessageNode(m))
   }
-  scroll.scrollTop = scrollToTop ? 0 : (wasAtBottom ? scroll.scrollHeight : scroll.scrollTop)
+  if (mode === 'bottom') scroll.scrollTop = scroll.scrollHeight
+  else if (mode === 'preserve') scroll.scrollTop = metricsBefore.top + (scroll.scrollHeight - metricsBefore.height)
+  else scroll.scrollTop = metricsBefore.top
+  updateNewHint()
+}
+
+function updateNewHint() {
+  const hint = $('detail-new-hint')
+  if (!hint) return
+  hint.hidden = !detail || detail.newHint <= 0
+  if (!hint.hidden) hint.textContent = `有 ${detail.newHint} 条新消息 · 查看最新`
+}
+
+function echoLabel(state) {
+  switch (state) {
+    case 'sending': return '我 · 发送中…'
+    case 'queued': return '我 · 已排队'
+    case 'accepted': return '我 · 送达待确认'
+    case 'delivered': return '我 · 已写入会话'
+    case 'unknown': return '我 · 投递结果未知（未重发）'
+    case 'failed': return '我 · 未发送'
+    default: return '我 · 发送中…'
+  }
 }
 
 function buildMessageNode(m) {
@@ -778,9 +1037,9 @@ function buildMessageNode(m) {
   const who = el('div', 'msg-who')
   let label
   if (mine) {
-    if (m.pending) {
-      label = m.local && !m.accepted ? '我 · 发送中…' : '我 · 待处理（已送达排队）'
-    } else label = '我'
+    if (m.local) label = echoLabel(m.echoState)
+    else if (m.pending) label = '我 · 已排队待处理'
+    else label = '我'
   } else label = '助手'
   if (m.at > 0 && !m.pending) {
     const d = new Date(m.at)
@@ -791,6 +1050,24 @@ function buildMessageNode(m) {
   const bubble = el('div', `msg-bubble ${mine ? 'user' : 'assistant'}`)
   bubble.appendChild(renderMarkdown(m.text))
   wrap.appendChild(bubble)
+  const failed = m.local && (m.echoState === 'failed' || m.echoState === 'unknown')
+  if (failed) {
+    const state = el('div', `msg-state ${m.echoState === 'unknown' ? 'warn-text' : 'bad-text'}`)
+    state.textContent = m.echoError || (m.echoState === 'unknown' ? '投递结果未知，未自动重发' : '未发送')
+    wrap.appendChild(state)
+    if (m.echoState === 'failed') {
+      const retry = el('button', 'btn small retry-btn', '重试')
+      retry.type = 'button'
+      retry.addEventListener('click', () => {
+        if (!detail) return
+        detail.localEchoes = detail.localEchoes.filter((e) => e.requestId !== m.requestId)
+        detailSignature = ''
+        renderDetail('keep')
+        sendDetailMessage(m.text)
+      })
+      wrap.appendChild(retry)
+    }
+  }
   return wrap
 }
 
@@ -814,6 +1091,7 @@ function updateProgressUi() {
     if (since) parts.push(`已运行 ${formatClock(Math.max(0, now - since))}`)
     if (p.step) parts.push(`第 ${p.step} 步`)
     if (p.toolCalls) parts.push(`工具 ${p.toolCalls} 次`)
+    if (p.lastEventAt && now - p.lastEventAt > 5 * 60 * 1000) parts.push('暂无更新')
   } else if (p.lastEndReason) {
     parts.push(`上次：${kindLabel(p.lastEndReason).replace('会话', '')}`)
   }
@@ -823,52 +1101,74 @@ function updateProgressUi() {
   $('detail-progress-meta').textContent = meta
 }
 
-async function sendDetailMessage() {
-  if (!detail || detail.sending) return
+function newRequestId() {
+  try {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID()
+  } catch {
+    /* fallback */
+  }
+  return `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+function setDetailBanner(text) {
+  const node = $('detail-banner')
+  node.hidden = !text
+  node.textContent = text || ''
+}
+
+async function sendDetailMessage(textOverride) {
+  if (!detail) return
+  const current = detail
+  if (current.sending) return
+  if (isStale()) {
+    setDetailBanner('数据已过期，已暂停发送。请先点右上角重新连接或等待扫描恢复。')
+    return
+  }
   const input = $('detail-input')
-  const text = input.value.trim()
+  const fromInput = typeof textOverride !== 'string'
+  const text = String(fromInput ? input.value : textOverride).trim()
   if (!text) return
-  detail.sending = true
+  current.sending = true
   const btn = $('detail-send')
   btn.disabled = true
   btn.textContent = '发送中…'
-  const echo = { text, at: Date.now(), accepted: false }
-  detail.localEchoes.push(echo)
-  input.value = ''
+  const requestId = newRequestId()
+  const echo = { requestId, text, at: Date.now(), state: 'sending', error: '' }
+  current.localEchoes.push(echo)
+  if (fromInput) input.value = ''
   detailSignature = ''
-  renderDetail(false)
-  const current = detail
+  const wasAtBottom = atBottom(scrollMetrics())
+  renderDetail(wasAtBottom ? 'bottom' : 'keep')
   try {
-    const result = await api.sendMessage(current.source, current.sessionId, text)
+    const result = await api.sendMessage(current.source, current.sessionId, text, requestId)
     if (detail !== current) return
     if (result && result.ok) {
-      echo.accepted = true
-      detailSignature = ''
-      renderDetail(false)
+      echo.state = result.state || 'queued'
+      echo.messageId = result.messageId || null
+      echo.error = ''
+      setDetailBanner('')
       setTimeout(loadDetailHistory, 300)
     } else {
-      current.localEchoes = current.localEchoes.filter((e) => e !== echo)
-      input.value = text
-      detailSignature = ''
-      renderDetail(false)
-      const msg = (result && result.error) || '发送失败'
-      $('detail-banner').hidden = false
-      $('detail-banner').textContent = `发送失败：${msg}`
+      const code = result && result.code
+      const unknown = !result || code === 'BRIDGE_TIMEOUT' || code === 'UNKNOWN_DELIVERY' || (result && result.state === 'unknown')
+      echo.state = unknown ? 'unknown' : 'failed'
+      echo.error = (result && result.error) || '发送失败'
+      setDetailBanner(unknown
+        ? `投递结果未知：${echo.error}（不会自动重发；可稍后看历史或手动重试）`
+        : `发送失败：${echo.error}`)
     }
   } catch (error) {
     if (detail === current) {
-      current.localEchoes = current.localEchoes.filter((e) => e !== echo)
-      input.value = text
-      detailSignature = ''
-      renderDetail(false)
-      $('detail-banner').hidden = false
-      $('detail-banner').textContent = `发送失败：${error && error.message ? error.message : error}`
+      echo.state = 'unknown'
+      echo.error = error && error.message ? error.message : String(error)
+      setDetailBanner(`投递结果未知：${echo.error}（不会自动重发）`)
     }
   } finally {
     current.sending = false
     if (detail === current) {
-      btn.disabled = false
-      btn.textContent = '发送'
+      updateComposerState()
+      detailSignature = ''
+      renderDetail(atBottom(scrollMetrics()) ? 'bottom' : 'keep')
     }
   }
 }
@@ -876,14 +1176,15 @@ async function sendDetailMessage() {
 function tick() {
   const now = Date.now()
   for (const node of document.querySelectorAll('[data-since]')) {
-    node.textContent = formatClock(now - Number(node.dataset.since))
+    node.textContent = formatClock(Math.max(0, now - Number(node.dataset.since)))
   }
   for (const node of document.querySelectorAll('[data-activity]')) {
     node.textContent = `最后活动 ${formatRelative(Number(node.dataset.activity), now)}`
   }
-  for (const node of document.querySelectorAll('[data-endedAt]')) {
+  for (const node of document.querySelectorAll('[data-ended-at]')) {
     node.textContent = `${formatRelative(Number(node.dataset.endedAt), now)}完成`
   }
+  updateSyncUi()
   if (detail) updateProgressUi()
 }
 
@@ -917,8 +1218,10 @@ function renderNotifyStatus() {
 function showNotice(title, body, options) {
   if (notificationPermission() !== 'granted') return false
   try {
-    const note = new Notification(title, { body, icon: '/icon.png', requireInteraction: true, ...options })
+    const onClick = options && typeof options.onClick === 'function' ? options.onClick : null
+    const note = new Notification(title, { body, icon: '/icon.png', requireInteraction: true, ...(options || {}) })
     note.onclick = () => {
+      try { if (onClick) onClick() } catch { /* ignore */ }
       window.focus()
       note.close()
     }
@@ -940,7 +1243,10 @@ function handleCompletions(completed) {
     seenCompletions.add(key)
     const meta = [sourceLabel(item.source), item.workspace, item.durationMs ? `用时 ${formatDuration(item.durationMs)}` : '']
       .filter(Boolean).join(' · ')
-    showNotice(`${kindLabel(item.reason)} · ${item.title}`, meta || item.title, { tag: `dsm-${key}` })
+    showNotice(`${kindLabel(item.reason)} · ${item.title}`, meta || item.title, {
+      tag: `dsm-${key}`,
+      onClick: () => openDetail(item),
+    })
   }
 }
 
@@ -971,11 +1277,107 @@ function setSettingsOpen(open) {
   settingsOpen = open
   $('settings').hidden = !open
   $('btn-settings').setAttribute('aria-expanded', open ? 'true' : 'false')
+  if (open) refreshDevices()
 }
 
 async function chooseRoot() {
   const result = await api.chooseRoot()
   if (result && result.error) window.alert(result.error)
+}
+
+const ROLE_NAMES = { watch: '监视（只看状态）', read: '可阅读（+历史对话）', send: '可发送（+发消息）' }
+
+async function refreshDevices() {
+  const box = $('device-list')
+  if (!box) return
+  let devices = []
+  try {
+    const result = await api.getDevices()
+    devices = Array.isArray(result.devices) ? result.devices : []
+  } catch {
+    devices = []
+  }
+  box.replaceChildren()
+  if (devices.length === 0) {
+    box.appendChild(el('div', 'device-empty', '还没有已配对设备。生成配对码，在手机「连接电脑」里输入地址与配对码。'))
+    return
+  }
+  for (const device of devices) {
+    const row = el('div', `device-row${device.revokedAt ? ' revoked' : ''}`)
+    const info = el('div', 'device-info')
+    info.appendChild(el('div', 'device-name', device.name || '未命名设备'))
+    const meta = [device.platform || 'Android', device.id]
+    if (device.lastSeenAt) meta.push(`最近 ${formatRelative(device.lastSeenAt, Date.now())}`)
+    if (device.revokedAt) meta.push('已撤销')
+    info.appendChild(el('div', 'device-meta', meta.join(' · ')))
+    row.appendChild(info)
+    if (!device.revokedAt) {
+      const select = el('select', 'device-role')
+      select.setAttribute('aria-label', `${device.name} 的权限`)
+      for (const role of ['watch', 'read', 'send']) {
+        const option = el('option', '', ROLE_NAMES[role])
+        option.value = role
+        if (device.role === role) option.selected = true
+        select.appendChild(option)
+      }
+      select.addEventListener('change', async () => {
+        try {
+          const result = await api.setDeviceRole(device.id, select.value)
+          if (result && result.error) window.alert(`修改权限失败：${result.error}`)
+        } catch (error) {
+          window.alert(`修改权限失败：${error && error.message ? error.message : error}`)
+        }
+        refreshDevices()
+      })
+      row.appendChild(select)
+      const revoke = el('button', 'btn small ghost', '撤销')
+      revoke.type = 'button'
+      revoke.addEventListener('click', async () => {
+        if (!window.confirm(`撤销「${device.name}」的配对？撤销后这台手机将立即失去访问权限。`)) return
+        try {
+          const result = await api.revokeDevice(device.id)
+          if (result && result.error) window.alert(`撤销失败：${result.error}`)
+        } catch (error) {
+          window.alert(`撤销失败：${error && error.message ? error.message : error}`)
+        }
+        refreshDevices()
+      })
+      row.appendChild(revoke)
+    }
+    box.appendChild(row)
+  }
+}
+
+function updatePairCodeUi() {
+  const node = $('pairing-code-info')
+  if (!node) return
+  if (!pairCodeInfo) {
+    node.textContent = '点右侧生成；2 分钟内有效，用后即失效'
+    return
+  }
+  const left = Math.max(0, Math.ceil((pairCodeInfo.expiresAt - Date.now()) / 1000))
+  if (left <= 0) {
+    node.textContent = '配对码已过期，请重新生成'
+    clearInterval(pairCodeTimer)
+    pairCodeTimer = null
+    return
+  }
+  node.textContent = `配对码 ${pairCodeInfo.code} · 剩余 ${Math.floor(left / 60)}:${pad2(left % 60)}（手机端「连接电脑」输入）`
+}
+
+async function issuePairCode() {
+  try {
+    const result = await api.issuePairingCode()
+    if (!result || result.error) throw new Error((result && result.error) || '生成失败')
+    pairCodeInfo = { code: result.code, expiresAt: result.expiresAt }
+    if (result.urls && result.urls.length) $('pairing-info').textContent = result.urls.join('\n')
+    if (pairCodeTimer) clearInterval(pairCodeTimer)
+    pairCodeTimer = setInterval(updatePairCodeUi, 1000)
+    updatePairCodeUi()
+    refreshDevices()
+  } catch (error) {
+    $('pairing-code-info').textContent = `生成失败：${error && error.message ? error.message : error}`
+  }
 }
 
 function wireUi() {
@@ -990,12 +1392,19 @@ function wireUi() {
     if (snapshot) renderSnapshot(snapshot)
   })
   $('btn-detail-back').addEventListener('click', closeDetail)
-  $('detail-send').addEventListener('click', sendDetailMessage)
+  $('detail-send').addEventListener('click', () => sendDetailMessage())
   $('detail-input').addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       sendDetailMessage()
     }
+  })
+  $('detail-new-hint').addEventListener('click', () => {
+    if (!detail) return
+    detail.newHint = 0
+    updateNewHint()
+    renderDetail('bottom')
   })
   $('btn-settings').addEventListener('click', () => setSettingsOpen(!settingsOpen))
   $('btn-settings-close').addEventListener('click', () => setSettingsOpen(false))
@@ -1003,10 +1412,23 @@ function wireUi() {
   $('btn-banner-choose').addEventListener('click', chooseRoot)
   $('btn-open-root').addEventListener('click', () => api.openRoot())
   $('btn-test-notify').addEventListener('click', authorizeAndTestNotify)
+  $('btn-pair-code').addEventListener('click', issuePairCode)
+  $('btn-reconnect').addEventListener('click', () => window.location.reload())
   $('chk-login').addEventListener('change', async (event) => {
     const enabled = event.target.checked
     const actual = await api.setOpenAtLogin(enabled)
     event.target.checked = Boolean(actual)
+  })
+  $('search-input').addEventListener('input', (event) => {
+    searchQuery = String(event.target.value || '').trim().toLowerCase()
+    groupLimits.clear()
+    listSignature = ''
+    if (snapshot) renderSnapshot(snapshot)
+  })
+  $('chk-abnormal').addEventListener('change', (event) => {
+    onlyAbnormal = Boolean(event.target.checked)
+    listSignature = ''
+    if (snapshot) renderSnapshot(snapshot)
   })
 }
 
@@ -1018,7 +1440,7 @@ async function boot() {
       Notification.requestPermission().then(renderNotifyStatus).catch(() => {})
     }
   }, { once: true })
-  api.onSnapshot(renderSnapshot)
+  eventsSource = api.onSnapshot(renderSnapshot)
   try {
     const snap = await api.getSnapshot()
     renderSnapshot(snap)
@@ -1031,13 +1453,14 @@ async function boot() {
     $('app-version').textContent = prefs && prefs.version ? `v${prefs.version}` : ''
     if (prefs && prefs.pairing) {
       const lines = []
-      lines.push(prefs.pairing.urls.length ? prefs.pairing.urls.join(' 或 ') : '（没有可用的局域网地址）')
-      lines.push(`令牌 ${prefs.pairing.token}`)
+      lines.push(prefs.pairing.urls.length ? prefs.pairing.urls.join('\n') : '（没有可用的局域网地址）')
+      lines.push(`电脑名 ${prefs.pairing.serverName || '—'}`)
       $('pairing-info').textContent = lines.join('\n')
     }
   } catch {
     /* ignore */
   }
+  refreshDevices()
   setInterval(tick, 1000)
 }
 
