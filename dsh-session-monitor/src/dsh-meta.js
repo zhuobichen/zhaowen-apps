@@ -215,4 +215,19 @@ export class DshMetadata {
     }
     return out
   }
+
+  /** WebUI 当前会话模型（投影缓存 rows.modelSelection；pending 优先于 lastUsed）。 */
+  modelSelectionOf(sessionId) {
+    const record = projectionRecord(this.dshHome, sessionId)
+    const row = record && record.rows && record.rows.modelSelection
+    const val = row && row.val
+    if (!val || typeof val !== 'object') return null
+    const sel = val.pending ?? val.lastUsed ?? val.next ?? null
+    if (!sel || typeof sel !== 'object' || typeof sel.provider !== 'string' || typeof sel.model !== 'string') return null
+    return {
+      provider: sel.provider,
+      model: sel.model,
+      ...(typeof sel.reasoningEffort === 'string' && sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
+    }
+  }
 }

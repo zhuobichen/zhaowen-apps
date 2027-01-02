@@ -11,6 +11,7 @@ public class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
         Prefs prefs = new Prefs(context);
+        if (!SendStore.pending(context).isEmpty()) SendQueueService.start(context);
         if (!prefs.monitorEnabled()) return;
         try {
             ContextCompat.startForegroundService(context, new Intent(context, MonitorService.class));

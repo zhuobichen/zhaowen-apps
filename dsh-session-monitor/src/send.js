@@ -79,6 +79,44 @@ function readJson(file) {
   }
 }
 
+function bridgeCandidates({ appDataDir, dshHome, env = process.env } = {}) {
+  const files = []
+  if (env.DSH_MONITOR_BRIDGE_FILE) files.push(env.DSH_MONITOR_BRIDGE_FILE)
+  if (appDataDir) files.push(path.join(appDataDir, 'dsh-bridge.json'))
+  if (dshHome) files.push(path.join(dshHome, 'monitor-bridge.json'))
+  return files
+}
+
+/** Call an authenticated endpoint on the local DSH bridge plugin. */
+export async function callDshBridge({ appDataDir, dshHome, env = process.env, pathname, method = 'GET', body = null, timeoutMs = 20000 } = {}) {
+  let lastError = { ok: false, code: 'BRIDGE_UNAVAILABLE', error: '未发现 DSH 本地桥插件' }
+  for (const file of bridgeCandidates({ appDataDir, dshHome, env })) {
+    const info = readJson(file)
+    if (!info || !Number.isInteger(info.port) || !info.token) continue
+    try {
+      const res = await fetch(`http://127.0.0.1:${info.port}${pathname}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${info.token}`,
+          ...(body === null ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(body === null ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      let data = null
+      try { data = await res.json() } catch { /* non-json */ }
+      if (!res.ok || !data || data.ok !== true) {
+        return { ok: false, code: data?.code || `BRIDGE_HTTP_${res.status}`, error: data?.error || `DSH 桥返回 HTTP ${res.status}` }
+      }
+      return { ok: true, ...data }
+    } catch (error) {
+      const code = error && error.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
+      lastError = { ok: false, code, error: `DSH 桥不可用：${error && error.message ? error.message : String(error)}` }
+    }
+  }
+  return lastError
+}
+
 async function postBridge(info, { sessionId, text, requestId }) {
   const res = await fetch(`http://127.0.0.1:${info.port}/send`, {
     method: 'POST',

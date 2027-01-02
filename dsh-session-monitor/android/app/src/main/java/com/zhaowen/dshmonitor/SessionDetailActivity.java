@@ -1,7 +1,12 @@
 package com.zhaowen.dshmonitor;
 
+import android.Manifest;
+import android.app.DownloadManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -16,13 +21,17 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -46,7 +55,7 @@ public class SessionDetailActivity extends AppCompatActivity {
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_WORKSPACE = "workspace";
 
-    private static final long POLL_MS = 2000;
+    private static final long POLL_MS = 1000;
     private static final int PAGE_SIZE = 60;
 
     private Prefs prefs;
@@ -59,7 +68,7 @@ public class SessionDetailActivity extends AppCompatActivity {
     private LinearLayout messageList;
     private ScrollView scroll;
     private EditText input;
-    private MaterialButton btnSend, btnNewHint;
+    private MaterialButton btnSend, btnNewHint, btnModel;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean loadingHistory = new AtomicBoolean(false);
     private final AtomicBoolean loadingOlder = new AtomicBoolean(false);
@@ -76,6 +85,10 @@ public class SessionDetailActivity extends AppCompatActivity {
     private DshApi.Progress progress = null;
     private String lastSignature = "";
     private boolean bannerIsStale = false;
+    private DshApi.ModelsResult models = null;
+    private String pendingDownloadUrl = null;
+    private String pendingDownloadName = null;
+    private static final int REQ_STORAGE_DOWNLOAD = 2101;
 
     private static class LocalEcho {
         String requestId;
@@ -127,8 +140,11 @@ public class SessionDetailActivity extends AppCompatActivity {
         input = findViewById(R.id.inputMessage);
         btnSend = findViewById(R.id.btnSend);
         btnNewHint = findViewById(R.id.btnNewHint);
+        btnModel = findViewById(R.id.btnModel);
         applyHeader();
         btnSend.setOnClickListener(v -> sendMessage());
+        btnModel.setOnClickListener(v -> loadModels(true));
+        if (!"dsh".equals(source)) btnModel.setVisibility(View.GONE);
         btnNewHint.setOnClickListener(v -> {
             newCount = 0;
             btnNewHint.setVisibility(View.GONE);
@@ -141,17 +157,20 @@ public class SessionDetailActivity extends AppCompatActivity {
         titleView.setText(titleText);
         StringBuilder sub = new StringBuilder(DshApi.sourceLabel(source));
         if (!workspace.isEmpty()) sub.append(" · ").append(workspace);
-        sub.append(" · 每 2 秒刷新进展");
+        sub.append(" · 每 1 秒刷新进展");
         subtitleView.setText(sub.toString());
     }
 
     @Override protected void onResume() {
         super.onResume();
+        syncStoredSends();
+        if (!SendStore.pending(this).isEmpty()) SendQueueService.start(this);
         handler.removeCallbacks(poll);
         handler.removeCallbacks(tick);
         handler.post(poll);
         handler.post(tick);
         updateSendEnabled();
+        if ("dsh".equals(source)) loadModels(false);
     }
 
     @Override protected void onPause() {
@@ -271,8 +290,49 @@ public class SessionDetailActivity extends AppCompatActivity {
         }
         for (int i = localEchoes.size() - 1; i >= 0; i--) {
             String rid = localEchoes.get(i).requestId;
-            if (rpcIds.contains(rid) || msgIds.contains(rid)) localEchoes.remove(i);
+            if (rpcIds.contains(rid) || msgIds.contains(rid)) {
+                localEchoes.remove(i);
+                SendStore.removeOutcome(this, rid);
+            }
         }
+    }
+
+    /** 把持久化的发送中/最近结果同步进当前页（退出重进后仍能看到并续发）。 */
+    private void syncStoredSends() {
+        if (source == null || sessionId == null) return;
+        Map<String, LocalEcho> byId = new HashMap<>();
+        for (LocalEcho e : localEchoes) byId.put(e.requestId, e);
+        for (SendStore.Pending p : SendStore.pending(this)) {
+            if (!source.equals(p.source) || !sessionId.equals(p.sessionId)) continue;
+            LocalEcho e = byId.get(p.requestId);
+            if (e == null) {
+                e = new LocalEcho();
+                e.requestId = p.requestId;
+                e.text = p.text;
+                e.at = p.at;
+                e.state = "sending";
+                localEchoes.add(e);
+                byId.put(e.requestId, e);
+            } else if ("sending".equals(e.state) || e.state.isEmpty()) {
+                e.state = "sending";
+            }
+        }
+        for (SendStore.Outcome o : SendStore.outcomes(this)) {
+            if (!source.equals(o.source) || !sessionId.equals(o.sessionId)) continue;
+            LocalEcho e = byId.get(o.requestId);
+            if (e == null) {
+                e = new LocalEcho();
+                e.requestId = o.requestId;
+                e.text = o.text;
+                e.at = o.at;
+                localEchoes.add(e);
+                byId.put(e.requestId, e);
+            }
+            e.state = o.state == null || o.state.isEmpty() ? "failed" : o.state;
+            e.error = o.error == null ? "" : o.error;
+            e.messageId = o.messageId == null ? "" : o.messageId;
+        }
+        lastSignature = "";
     }
 
     private List<DshApi.HistoryMessage> mergedMessages() {
@@ -324,6 +384,7 @@ public class SessionDetailActivity extends AppCompatActivity {
 
     private void loadHistory() {
         if (!loadingHistory.compareAndSet(false, true)) return;
+        syncStoredSends();
         final List<String> servers = prefs.serverList();
         final String token = prefs.token();
         final boolean wasInitialized = initialized;
@@ -565,26 +626,44 @@ public class SessionDetailActivity extends AppCompatActivity {
 
         final boolean failed = mine && m.pending && !TextUtils.isEmpty(m.localRequestId)
                 && ("failed".equals(m.localState) || "unknown".equals(m.localState));
-        TextView body = new TextView(this);
-        CharSequence rendered = MarkdownRenderer.render(this, m.text);
-        body.setText(rendered);
-        body.setTextSize(16);
-        body.setTextColor(getColor(R.color.ink));
-        // Match the 1.55 em baseline distance at the current font scale.
-        body.setLineSpacing(Math.max(0f, body.getTextSize() * 1.55f - body.getPaint().getFontSpacing()), 1f);
-        // 只有真的含链接时才启用 LinkMovementMethod，避免普通气泡抢走 ScrollView 的拖动手势
-        if (rendered instanceof android.text.Spanned
-                && ((android.text.Spanned) rendered).getSpans(0, rendered.length(), android.text.style.ClickableSpan.class).length > 0) {
-            body.setMovementMethod(LinkMovementMethod.getInstance());
-            body.setHighlightColor(0x00000000);
+        if (!TextUtils.isEmpty(m.text)) {
+            TextView body = new TextView(this);
+            CharSequence rendered = MarkdownRenderer.render(this, m.text, this::handleLinkClick);
+            body.setText(rendered);
+            body.setTextSize(16);
+            body.setTextColor(getColor(R.color.ink));
+            // Match the 1.55 em baseline distance at the current font scale.
+            body.setLineSpacing(Math.max(0f, body.getTextSize() * 1.55f - body.getPaint().getFontSpacing()), 1f);
+            // 只有真的含链接时才启用 LinkMovementMethod，避免普通气泡抢走 ScrollView 的拖动手势
+            if (rendered instanceof android.text.Spanned
+                    && ((android.text.Spanned) rendered).getSpans(0, rendered.length(), android.text.style.ClickableSpan.class).length > 0) {
+                body.setMovementMethod(LinkMovementMethod.getInstance());
+                body.setHighlightColor(0x00000000);
+            }
+            body.setBackgroundResource(mine ? R.drawable.bg_bubble_user : R.drawable.bg_bubble_assistant);
+            body.setPadding(dp(12), dp(9), dp(12), dp(9));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(3);
+            body.setLayoutParams(lp);
+            body.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * (mine ? 0.86f : 0.94f)));
+            wrap.addView(body);
         }
-        body.setBackgroundResource(mine ? R.drawable.bg_bubble_user : R.drawable.bg_bubble_assistant);
-        body.setPadding(dp(12), dp(9), dp(12), dp(9));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(3);
-        body.setLayoutParams(lp);
-        body.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * (mine ? 0.86f : 0.94f)));
-        wrap.addView(body);
+
+        for (DshApi.FileRef f : m.files) {
+            TextView file = new TextView(this);
+            String size = f.bytes > 0 ? " · " + formatFileSize(f.bytes) : "";
+            file.setText("📎 " + f.name + size + " · 点击下载");
+            file.setTextSize(13);
+            file.setTextColor(getColor(R.color.teal));
+            file.setPadding(dp(10), dp(6), dp(10), dp(6));
+            file.setBackgroundResource(R.drawable.bg_bubble_assistant);
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = dp(4);
+            file.setLayoutParams(flp);
+            file.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * 0.9f));
+            file.setOnClickListener(v -> downloadAttachment(f));
+            wrap.addView(file);
+        }
 
         if (failed) {
             TextView state = new TextView(this);
@@ -619,6 +698,7 @@ public class SessionDetailActivity extends AppCompatActivity {
                 localEchoes.remove(i);
             }
         }
+        SendStore.removeOutcome(this, requestId);
         lastSignature = "";
         renderHistory(mergedMessages(), hasOlder(), false, false);
         if (text == null) return;
@@ -640,8 +720,8 @@ public class SessionDetailActivity extends AppCompatActivity {
         }
         if (!sending.compareAndSet(false, true)) return;
         // 只清空本次提交的文字；之后用户新输入的草稿不会被失败结果覆盖
-        input.setText("");
         startSend(text);
+        input.setText("");
     }
 
     private void startSend(final String text) {
@@ -654,43 +734,305 @@ public class SessionDetailActivity extends AppCompatActivity {
         echo.at = System.currentTimeMillis();
         echo.state = "sending";
         localEchoes.add(echo);
+        final SendStore.Pending pending = new SendStore.Pending();
+        pending.requestId = requestId;
+        pending.source = source;
+        pending.sessionId = sessionId;
+        pending.text = text;
+        pending.at = echo.at;
+        SendStore.enqueue(getApplicationContext(), pending);
+        SendQueueService.start(getApplicationContext());
+        sending.set(false);
         lastSignature = "";
+        updateSendEnabled();
         renderHistory(mergedMessages(), hasOlder(), false, false);
+        Toast.makeText(this, "已加入发送队列，退出本页也会继续发送", Toast.LENGTH_SHORT).show();
+    }
 
-        final List<String> serverList = prefs.serverList();
-        final String base = prefs.activeServer().isEmpty()
-                ? (serverList.isEmpty() ? "" : serverList.get(0))
-                : prefs.activeServer();
+    /* ---------------- 文件下载通道 ---------------- */
+
+    private String formatFileSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        double v = bytes / 1024.0;
+        if (v < 1024) return String.format(Locale.getDefault(), "%.1f KB", v);
+        v /= 1024.0;
+        if (v < 1024) return String.format(Locale.getDefault(), "%.1f MB", v);
+        return String.format(Locale.getDefault(), "%.2f GB", v / 1024.0);
+    }
+
+    private String activeBase() {
+        List<String> servers = prefs.serverList();
+        String base = prefs.activeServer();
+        if (base == null || base.isEmpty()) base = servers.isEmpty() ? "" : servers.get(0);
+        return base == null ? "" : base;
+    }
+
+    private void handleLinkClick(String url) {
+        String u = url == null ? "" : url.trim();
+        if (u.isEmpty()) return;
+        if (u.matches("(?i)^(https?|mailto|tel):.*")) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(u));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception e) {
+                Toast.makeText(this, "无法打开链接", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        downloadPath(u);
+    }
+
+    private void downloadAttachment(DshApi.FileRef f) {
+        if (f == null || TextUtils.isEmpty(f.attachmentId)) return;
+        String base = activeBase();
+        if (base.isEmpty()) {
+            Toast.makeText(this, "未配置电脑地址", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            String url = DshApi.fileDownloadUrl(base, source, sessionId, f.attachmentId, null);
+            startDownload(url, TextUtils.isEmpty(f.name) ? "attachment" : f.name);
+        } catch (Exception e) {
+            Toast.makeText(this, "下载地址生成失败", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void downloadPath(String raw) {
+        String base = activeBase();
+        if (base.isEmpty()) {
+            Toast.makeText(this, "未配置电脑地址", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = raw;
+        int q = name.indexOf('?');
+        if (q >= 0) name = name.substring(0, q);
+        int h = name.lastIndexOf('#');
+        if (h > 0) {
+            String after = name.substring(h + 1);
+            if (!after.contains("/") && !after.contains("\\")) name = name.substring(0, h);
+        }
+        name = name.replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) name = name.substring(slash + 1);
+        if (name.isEmpty()) name = "download";
+        try {
+            String url = DshApi.fileDownloadUrl(base, source, sessionId, null, raw);
+            startDownload(url, name);
+        } catch (Exception e) {
+            Toast.makeText(this, "下载地址生成失败", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void startDownload(String url, String name) {
+        if (android.os.Build.VERSION.SDK_INT < 29
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            pendingDownloadUrl = url;
+            pendingDownloadName = name;
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_DOWNLOAD);
+            return;
+        }
+        performDownload(url, name);
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_STORAGE_DOWNLOAD) return;
+        String url = pendingDownloadUrl;
+        String name = pendingDownloadName;
+        pendingDownloadUrl = null;
+        pendingDownloadName = null;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED && url != null) {
+            performDownload(url, name == null ? "download" : name);
+        } else {
+            Toast.makeText(this, "需要存储权限才能保存文件", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void performDownload(String url, String name) {
+        try {
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm == null) {
+                Toast.makeText(this, "系统下载服务不可用", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String safe = name == null ? "download" : name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+            if (safe.isEmpty()) safe = "download";
+            if (safe.length() > 120) safe = safe.substring(0, 100) + safe.substring(safe.length() - 20);
+            String dest = "DSH_" + safe;
+            try {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (new File(dir, dest).exists()) {
+                    int dot = dest.lastIndexOf('.');
+                    String stem = dot > 0 ? dest.substring(0, dot) : dest;
+                    String ext = dot > 0 ? dest.substring(dot) : "";
+                    dest = stem + "_" + System.currentTimeMillis() + ext;
+                }
+            } catch (Exception ignored) { }
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            request.addRequestHeader("Authorization", "Bearer " + prefs.token());
+            request.setTitle(safe);
+            request.setDescription("会话监视器文件下载");
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setMimeType("application/octet-stream");
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, dest);
+            dm.enqueue(request);
+            Toast.makeText(this, "开始下载：" + safe, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "下载失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /* ---------------- 模型切换（与 DSH WebUI 同一会话模型） ---------------- */
+
+    private void loadModels(boolean showDialog) {
+        if (!"dsh".equals(source) || !prefs.isPaired()) return;
+        final List<String> servers = prefs.serverList();
         final String token = prefs.token();
+        if (showDialog) btnModel.setText("模型：读取中…");
         new Thread(() -> {
-            DshApi.SendResult result = DshApi.send(base, token, source, sessionId, text, requestId);
+            DshApi.ModelsResult result = DshApi.fetchModels(servers, token, source, sessionId);
             runOnUiThread(() -> {
-                sending.set(false);
+                if (isFinishing() || isDestroyed()) return;
+                models = result;
+                updateModelButton();
+                if (showDialog) showModelsDialog();
+            });
+        }, "dsh-models").start();
+    }
+
+    private String modelDisplayName(DshApi.ModelSelection sel) {
+        if (sel == null || TextUtils.isEmpty(sel.model)) return "未选择";
+        if (models != null) {
+            for (DshApi.ModelGroup g : models.groups) {
+                for (DshApi.ModelChoice c : g.models) {
+                    if (sel.provider.equals(c.providerId) && sel.model.equals(c.modelId)) {
+                        String name = c.modelName;
+                        if (!TextUtils.isEmpty(sel.reasoningEffort)) {
+                            for (DshApi.ModelEffort e : c.efforts) {
+                                if (sel.reasoningEffort.equals(e.id)) {
+                                    name += " · " + e.name;
+                                    break;
+                                }
+                            }
+                        }
+                        return name;
+                    }
+                }
+            }
+        }
+        return sel.model + (TextUtils.isEmpty(sel.reasoningEffort) ? "" : " · " + sel.reasoningEffort);
+    }
+
+    private void updateModelButton() {
+        if (btnModel == null) return;
+        if (!"dsh".equals(source)) {
+            btnModel.setVisibility(View.GONE);
+            return;
+        }
+        String name = models != null ? modelDisplayName(models.current) : "读取中…";
+        String suffix = models != null && !models.bridgeAvailable ? "（桥未运行）" : "";
+        btnModel.setText("模型：" + name + suffix);
+    }
+
+    private void showModelsDialog() {
+        if (models == null) return;
+        if (!models.ok) {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("切换模型")
+                    .setMessage(models.error == null || models.error.isEmpty() ? "无法读取模型目录" : models.error)
+                    .setPositiveButton("关闭", null)
+                    .show();
+            return;
+        }
+        if (!models.bridgeAvailable || models.groups.isEmpty()) {
+            String message = "当前模型：" + modelDisplayName(models.current) + "\n\n"
+                    + (models.error == null || models.error.isEmpty()
+                    ? "需要在电脑端更新并重启 DSH 本地发送桥插件（bridge/dsh-plugin）后才能切换模型。"
+                    : models.error);
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("切换模型")
+                    .setMessage(message)
+                    .setPositiveButton("刷新", (d, w) -> loadModels(true))
+                    .setNegativeButton("关闭", null)
+                    .show();
+            return;
+        }
+        final List<DshApi.ModelChoice> choices = new ArrayList<>();
+        for (DshApi.ModelGroup g : models.groups) for (DshApi.ModelChoice c : g.models) choices.add(c);
+        if (choices.isEmpty()) {
+            Toast.makeText(this, "没有可用模型", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[choices.size()];
+        int checked = -1;
+        DshApi.ModelSelection cur = models.current;
+        for (int i = 0; i < choices.size(); i++) {
+            DshApi.ModelChoice c = choices.get(i);
+            labels[i] = (c.providerName == null || c.providerName.equals(c.providerId) ? "" : c.providerName + " / ") + c.modelName;
+            if (cur != null && cur.provider.equals(c.providerId) && cur.model.equals(c.modelId)) checked = i;
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("选择模型（与电脑端当前会话同步）")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    chooseEffort(choices.get(which));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void chooseEffort(final DshApi.ModelChoice choice) {
+        if (choice.efforts == null || choice.efforts.isEmpty()) {
+            selectModelChoice(choice, "");
+            return;
+        }
+        String[] labels = new String[choice.efforts.size() + 1];
+        labels[0] = TextUtils.isEmpty(choice.defaultEffort) ? "默认强度（自动）" : "默认强度（" + choice.defaultEffort + "）";
+        int checked = 0;
+        DshApi.ModelSelection cur = models == null ? null : models.current;
+        for (int i = 0; i < choice.efforts.size(); i++) {
+            DshApi.ModelEffort e = choice.efforts.get(i);
+            labels[i + 1] = e.name;
+            if (cur != null && cur.provider.equals(choice.providerId) && cur.model.equals(choice.modelId)
+                    && cur.reasoningEffort.equals(e.id)) checked = i + 1;
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("选择思考强度 · " + choice.modelName)
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    selectModelChoice(choice, which == 0 ? "" : choice.efforts.get(which - 1).id);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void selectModelChoice(final DshApi.ModelChoice choice, final String effort) {
+        final List<String> servers = prefs.serverList();
+        final String token = prefs.token();
+        btnModel.setText("模型：切换中…");
+        new Thread(() -> {
+            DshApi.SelectModelResult result = DshApi.selectModel(servers, token, source, sessionId,
+                    choice.providerId, choice.modelId, effort);
+            runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (result.ok) {
-                    echo.state = result.state.isEmpty() ? "queued" : result.state;
-                    echo.messageId = result.messageId;
-                    if (!bannerIsStale) {
-                        bannerIsStale = false;
-                        banner.setVisibility(View.GONE);
+                    if (models == null) models = new DshApi.ModelsResult();
+                    models.current = result.selected != null ? result.selected : new DshApi.ModelSelection();
+                    if (result.selected == null) {
+                        models.current.provider = choice.providerId;
+                        models.current.model = choice.modelId;
+                        models.current.reasoningEffort = effort;
                     }
-                    String msg = "queued".equals(echo.state) ? "已进入会话队列（已排队）"
-                            : "已提交，等待历史确认送达";
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
-                    handler.postDelayed(this::loadHistory, 500);
+                    updateModelButton();
+                    Toast.makeText(this, "已切换到 " + modelDisplayName(models.current), Toast.LENGTH_SHORT).show();
+                    lastSignature = "";
+                    loadHistory();
                 } else {
-                    echo.state = "unknown".equals(result.state) ? "unknown" : "failed";
-                    echo.error = result.error;
-                    if (isFresh()) {
-                        showBanner(false, ("unknown".equals(echo.state) ? "投递结果未知：" : "发送失败：") + result.error
-                                + ("unknown".equals(echo.state) ? "（未自动重发，可稍后看历史或手动重试）" : ""));
-                    }
-                    Toast.makeText(this, "unknown".equals(echo.state) ? "投递结果未知，未自动重发" : "发送失败：" + result.error, Toast.LENGTH_LONG).show();
+                    updateModelButton();
+                    Toast.makeText(this, "切换失败：" + (result.error == null ? "未知错误" : result.error), Toast.LENGTH_LONG).show();
                 }
-                updateSendEnabled();
-                lastSignature = "";
-                renderHistory(mergedMessages(), hasOlder(), false, false);
             });
-        }, "dsh-send").start();
+        }, "dsh-model-select").start();
     }
 }

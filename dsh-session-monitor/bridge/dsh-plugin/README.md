@@ -19,3 +19,4 @@ dsh plugin --profile web add "<app>\bridge\dsh-plugin"
 - 只绑定 `127.0.0.1`，所有 `/send` 请求必须带 `Authorization: Bearer <token>`。
 - 只支持向普通顶层会话发送文本，不支持子代理、归档会话或附件。
 - 投递成功只代表目标会话的收件箱接受了消息；模型是否回答、何时回答取决于 DSH 自己的运行状态。
+- 同端口还提供 `GET /models`（透传 `modelController.catalog()`，返回与 WebUI 同源的模型/思考强度目录）与 `POST /select-model`（调用 `sessionController.selectModel` 切换当前会话模型，并像 WebUI 一样保存默认选择）。两者都需要同一个 `Authorization: Bearer <token>`，模型切换仅支持非子代理的 DSH 会话。

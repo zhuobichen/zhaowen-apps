@@ -10,7 +10,11 @@
 - **运行中**：汇总 DSH 与 Codex 当前正在运行的会话，显示来源（DSH / Codex）、标题、工作区、已运行时长、最后活动时间；长时间没有新事件会标注「暂无更新」（不会误报完成）。
 - **其他会话**：列出 DSH WebUI 侧栏可见的**所有未归档会话**（`workspace.json` 的工作区与顺序、`archivedSessionIds` 归档过滤、投影缓存标题），以及 Codex 的 rollout 会话；非运行中的会话显示「最近完成 / 空闲」与最后活动时间（有异常时把出错/中断原因排在前面），按工作区稳定编号分组（同名工作区不会混在一起）。
 - **子代理归属**：DSH 子代理会话（`parentSession`）不作为单独会话列出，挂到父会话下显示「含 N 个子代理（M 个运行中）」；子代理结束不单独通知。Codex 同样排除子代理上报。
-- **实时进展**：会话详情顶部进展条每 2 秒刷新：当前是「正在调用工具 X…」「正在生成回复（第 N 步）」「工具 X 已返回」还是「已完成/空闲」，并显示已运行时长、步数、工具调用次数、最后活动时间与工具参数摘要。
+- **实时进展**：会话详情顶部进展条每秒刷新：当前是「正在调用工具 X…」「正在生成回复（第 N 步）」「工具 X 已返回」还是「已完成/空闲」，并显示已运行时长、步数、工具调用次数、最后活动时间与工具参数摘要。
+- **1 秒刷新**：手机与电脑端详情页每秒刷新消息与进展。
+- **模型切换**：DSH 会话详情页提供与 WebUI 同源的模型目录（provider/model + reasoning effort），通过本地桥调用 `sessionController.selectModel` 切换当前会话模型并保存为默认选择。模型目录服务不可用时会显示桥未运行的提示。
+- **文件下载通道**：会话中的附件（`file` 块）与助手文字里的本地 Markdown 文件链接都可点击下载。电脑端 `/api/mobile/file` 只放行**该会话对话里真实出现过的文件**（附件 sha256 或本地链接白名单），支持 Range 传输；手机使用系统 DownloadManager 下载到 Downloads，退出 App 后仍继续下载。需要「可阅读」权限。
+- **可靠发送**：手机点发送时先把 `clientRequestId` 写入本地持久化队列，再由前台服务 `SendQueueService` 投递；立即退出详情页/切后台不会丢消息。连接不上电脑的消息会保留重试（幂等 requestId 避免重复）；返回「结果未知」的消息绝不自动重发。
 - **格式化对话**：手机上用户与助手文字按 Markdown 渲染（标题、粗体/斜体、行内代码、代码块、列表、引用、链接、表格等宽块），不再是一大段纯文本。
 - **发送回执**：每次发送带客户端生成的 `clientRequestId`，气泡显示「发送中 / 已排队 / 送达待确认 / 未发送 / 投递结果未知」；同编号同内容重复到达是幂等的，同编号不同内容返回 409。只有历史里出现带同一 `rpcId` 的用户消息才合并气泡并标为「已写入会话」，不再按文本内容去重。结果未知时**绝不自动重发**；失败时保留原文气泡，不覆盖用户新输入的草稿。
 - **同步状态**：顶栏显示同步状态而非全局运行数：`正在读取…`、`已同步 · HH:MM`、或超过 15 秒无新扫描时的 `数据停留在 HH:MM`（保留旧列表、暂停发送、提供重新连接）；会话 5 分钟没有新事件显示「暂无更新」。
@@ -57,7 +61,9 @@
   - 消息带 `msgId`（DSH 消息 `id` / Codex `payload.id`）与 `rpcId`（DSH `source.rpcId`）供手机端与待处理项、发送回执关联去重。
   - 超过 64MB 的 DSH 大日志从文件尾部读取最多 64MB 的帧（`truncated:true`），不再直接返回空历史。
 - `POST /api/mobile/send`：body `{ "source": "dsh|codex", "sessionId": "<id>", "text": "...", "clientRequestId": "<8~120 位>" }`，只接受非空纯文本（最多 16000 字），需要「可发送」权限。服务端先按 `设备+来源+会话+请求编号` 落回执再调用发送器：同编号同内容返回原状态（幂等），同编号不同内容返回 409 `REQUEST_CONFLICT`；响应含 `requestId/state/messageId`。`state` 为 `pending / queued / accepted / delivered / failed / unknown`；`unknown`（例如桥超时）表示结果未知，调用方不得自动重发。`GET /api/mobile/send-status?...&requestId=<id>` 可查询回执。Codex 发送前校验会话 cwd 目录仍存在（`SESSION_DIR_UNAVAILABLE`），DSH 凭完整会话索引确认会话。
-- `GET /api/mobile/snapshot` 仅返回展示必需字段（不含本机路径 `cwd`、令牌、工具参数），并带 `scan: { ok, lastSuccessAt, error }`；`GET /api/mobile/events?since=<游标>` 返回结束事件流（不传 `since` 或传 `baseline` 只取基线 `latestId`），用于断线补通知与去重。
+    - `GET /api/mobile/snapshot` 仅返回展示必需字段（不含本机路径 `cwd`、令牌、工具参数），并带 `scan: { ok, lastSuccessAt, error }`；`GET /api/mobile/events?since=<游标>` 返回结束事件流（不传 `since` 或传 `baseline` 只取基线 `latestId`），用于断线补通知与去重。
+    - `GET /api/mobile/file?source=dsh&sessionId=<id>&attachmentId=sha256:...` 或 `&path=<本地文件绝对路径>`：文件传输通道。只允许该会话对话中引用过的附件/本地链接，未引用返回 400 `FILE_NOT_REFERENCED`；需要「可阅读」权限。
+    - `GET /api/mobile/models?source=dsh&sessionId=<id>`：返回当前模型（读投影缓存 `rows.modelSelection`）与 DSH `modelController.catalog()` 模型目录（provider/model/思考强度）。`POST /api/mobile/select-model` body `{source:"dsh", sessionId, provider, model, reasoningEffort?}`：调用 `sessionController.selectModel` 切换当前会话模型，需要「可发送」权限。
 - 本机管理接口（`/api/snapshot`、`/api/events`、`/api/prefs`、`/api/choose-root`、`/api/open-root`、`/api/quit`、`/api/pairing/code`、`/api/devices*`）只接受本机管理凭据，设备凭据一律 403。
 - 每页 60 条，手机端顶部「加载更早消息」用 `before` 游标继续向前翻页，不丢早期对话；单条文本截断到 20000 字。Codex 历史只读最近 64MB，DSH 历史按需从后往前解析，避免为了看最后一屏解压整份大日志。
 - 对同一会话有发送中的请求时返回 `SESSION_BUSY`，避免手机重复点击造成重复投递；桥插件与监视器之间的超时已对齐（桥 30 秒、客户端 35 秒），桥侧超时返回 `UNKNOWN_DELIVERY` 而不是可重试的失败。
@@ -148,7 +154,8 @@ python scripts/make-icons.py   # 重新生成图标（需要 Pillow）
 
 - 仅按 Windows 验证（目录选择框、开机启动用到了 PowerShell/启动文件夹）；其它平台未做适配。
 - **Codex 监视依赖 rollout JSONL 日志**（`$CODEX_HOME/sessions` / `archived_sessions`）。若本机 Codex 版本/配置只写其他存储（例如 SQLite history）或日志文件尚未落盘，监视器会把它当作无会话而不是猜状态；此时需确认 Codex 的 session rollout 落盘正常。
-- **DSH 发送桥需要安装并重启 DSH 才生效**；不装时只能走 headless 兜底，目标会话被 Web 占用时会失败。
+    - **DSH 发送桥需要安装并重启 DSH 才生效**；不装时只能走 headless 兜底，目标会话被 Web 占用时会失败。
+    - **模型切换需要电脑端安装并重启最新版 DSH 本地桥插件**（`bridge/dsh-plugin` 新增 `/models` 与 `/select-model`）；未安装时仍可查看当前模型但无法切换。
 - 公开构建的 Android App 不再内置任何地址或令牌（构建脚本忽略本机 `local.defaults.properties`），首次启动必须配对；一次性配对码是 6 位数字（未实现二维码扫描）。设备凭据目前保存在应用私有 SharedPreferences 中，未接入 Android Keystore / HTTPS。
 - 桌面端与手机端仍使用轮询 + 全量重建列表（未改成 RecyclerView / 虚拟列表）；桌面端大分组与搜索已分页，历史读取已移到工作线程。
 - 手机历史只显示文字对话；工具调用、工具结果、推理、图片/文件和系统注入内容不提供查看。每页 60 条、可连续向前翻页；单条长度上限 20000 字。

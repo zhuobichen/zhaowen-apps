@@ -40,6 +40,14 @@ const api = {
   },
   sendStatus: (source, sessionId, requestId) =>
     jsonFetch(`/api/mobile/send-status?source=${encodeURIComponent(source)}&sessionId=${encodeURIComponent(sessionId)}&requestId=${encodeURIComponent(requestId)}`),
+  fetchModels: (source, sessionId) =>
+    jsonFetch(`/api/mobile/models?source=${encodeURIComponent(source)}&sessionId=${encodeURIComponent(sessionId)}`),
+  selectModel: (source, sessionId, provider, model, reasoningEffort) =>
+    jsonFetch('/api/mobile/select-model', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source, sessionId, provider, model, reasoningEffort: reasoningEffort || '' }),
+    }),
   getDevices: () => jsonFetch('/api/devices'),
   issuePairingCode: () => jsonFetch('/api/pairing/code', { method: 'POST' }),
   setDeviceRole: (id, role) =>
@@ -297,11 +305,21 @@ function appendInline(parent, text) {
           flush()
           const label = s.slice(open + 1, closeLabel) || (image ? '图片' : '链接')
           const url = s.slice(closeLabel + 2, closeUrl).trim()
-          if (/^https?:\/\//i.test(url)) {
+          const cleanUrl = url.startsWith('<') && url.endsWith('>') ? url.slice(1, -1).trim() : url
+          if (/^https?:\/\//i.test(cleanUrl)) {
             const a = el('a', 'md-link', label)
-            a.href = url
+            a.href = cleanUrl
             a.target = '_blank'
             a.rel = 'noreferrer noopener'
+            parent.appendChild(a)
+          } else if (detail && /^(?:[A-Za-z]:[\\/]|\\\\|\/|file:)/i.test(cleanUrl)) {
+            const a = el('a', 'md-link', label)
+            a.href = '#'
+            a.title = '通过文件传输通道下载'
+            a.addEventListener('click', (event) => {
+              event.preventDefault()
+              downloadDetailFile({ path: cleanUrl, name: label })
+            })
             parent.appendChild(a)
           } else {
             parent.appendChild(document.createTextNode(label))
@@ -721,6 +739,7 @@ function openDetail(item) {
     title: item.title || '未命名会话',
     workspace: item.workspace || '',
     messages: new Map(),
+    models: null,
     maxSeq: 0,
     pending: [],
     progress: null,
@@ -741,14 +760,17 @@ function openDetail(item) {
   $('detail-banner').hidden = true
   $('detail-input').value = ''
   $('detail-new-hint').hidden = true
+  $('detail-model').hidden = item.source !== 'dsh'
+  $('detail-model').textContent = '模型：读取中…'
   $('btn-detail-back').focus()
   updateDetailHeader()
+  if (item.source === 'dsh') loadDetailModels()
   updateComposerState()
   renderDetail('bottom')
   loadDetailHistory()
   clearInterval(detailHistoryTimer)
   clearInterval(detailTickTimer)
-  detailHistoryTimer = setInterval(() => loadDetailHistory(), 2000)
+    detailHistoryTimer = setInterval(() => loadDetailHistory(), 1000)
   detailTickTimer = setInterval(() => {
     if (detail) updateProgressUi()
   }, 1000)
@@ -777,8 +799,173 @@ function updateDetailHeader() {
   $('detail-title').textContent = detail.title || detail.sessionId
   const parts = [sourceLabel(detail.source)]
   if (detail.workspace) parts.push(detail.workspace)
-  parts.push(isStale() ? '同步已停滞' : '每 2 秒刷新进展')
+  parts.push(isStale() ? '同步已停滞' : '每 1 秒刷新进展')
   $('detail-subtitle').textContent = parts.join(' · ')
+}
+
+function modelDisplayName(sel) {
+  if (!sel || !sel.model) return '未选择'
+  const groups = detail && detail.models && Array.isArray(detail.models.groups) ? detail.models.groups : []
+  for (const g of groups) {
+    for (const m of g.models || []) {
+      if (sel.provider === g.id && sel.model === m.id) {
+        let name = m.name || m.id
+        if (sel.reasoningEffort && m.reasoning && Array.isArray(m.reasoning.efforts)) {
+          const hit = m.reasoning.efforts.find((e) => e.id === sel.reasoningEffort)
+          if (hit) name += ` · ${hit.name || hit.id}`
+        }
+        return name
+      }
+    }
+  }
+  return sel.model + (sel.reasoningEffort ? ` · ${sel.reasoningEffort}` : '')
+}
+
+function updateModelUi() {
+  const btn = $('detail-model')
+  if (!btn) return
+  if (!detail || detail.source !== 'dsh') {
+    btn.hidden = true
+    return
+  }
+  btn.hidden = false
+  const models = detail.models
+  if (!models) {
+    btn.textContent = '模型：读取中…'
+    btn.disabled = true
+    return
+  }
+  btn.disabled = false
+  btn.textContent = `模型：${modelDisplayName(models.current)}${models.bridgeAvailable === false ? '（桥未运行）' : ''}`
+}
+
+async function loadDetailModels() {
+  if (!detail || detail.source !== 'dsh') return
+  const current = detail
+  try {
+    const result = await api.fetchModels('dsh', current.sessionId)
+    if (detail !== current) return
+    detail.models = result
+    updateModelUi()
+  } catch (error) {
+    if (detail !== current) return
+    detail.models = { ok: false, error: error && error.message ? error.message : String(error), current: null, groups: [] }
+    updateModelUi()
+  }
+}
+
+async function selectDetailModel(provider, model, reasoningEffort) {
+  if (!detail) return
+  const current = detail
+  try {
+    const result = await api.selectModel('dsh', current.sessionId, provider, model, reasoningEffort)
+    if (detail !== current) return
+    if (!result || result.ok !== true) {
+      setDetailBanner(`切换模型失败：${(result && (result.error || result.code)) || '未知错误'}`)
+      return
+    }
+    if (!detail.models) detail.models = { ok: true, bridgeAvailable: true, current: null, groups: [] }
+    detail.models.current = result.selected || { provider, model, reasoningEffort: reasoningEffort || '' }
+    updateModelUi()
+    setDetailBanner('')
+    setTimeout(loadDetailHistory, 300)
+  } catch (error) {
+    if (detail === current) setDetailBanner(`切换模型失败：${error && error.message ? error.message : error}`)
+  }
+}
+
+function openDetailModelPicker() {
+  if (!detail || detail.source !== 'dsh') return
+  const models = detail.models
+  if (!models || !models.ok) {
+    window.alert((models && models.error) || '模型目录尚未读取完成，请稍后再试')
+    return
+  }
+  if (!models.bridgeAvailable || !Array.isArray(models.groups) || models.groups.length === 0) {
+    window.alert(`当前模型：${modelDisplayName(models.current)}\n\n${models.error || '需要在电脑端更新并重启 DSH 本地发送桥插件（bridge/dsh-plugin）后才能切换模型。'}`)
+    return
+  }
+  const choices = []
+  for (const g of models.groups) for (const m of g.models || []) choices.push({ group: g, model: m })
+  if (!choices.length) {
+    window.alert('没有可用模型')
+    return
+  }
+  const dialog = document.createElement('dialog')
+  dialog.className = 'settings'
+  dialog.style.width = 'min(460px, 92vw)'
+  const body = el('div', 'settings-body')
+  const title = el('h3', 'settings-head', '选择模型（与 DSH WebUI 同一会话）')
+  title.style.margin = '0 0 10px'
+  body.appendChild(title)
+  const modelSelect = document.createElement('select')
+  modelSelect.style.width = '100%'
+  modelSelect.style.padding = '8px'
+  choices.forEach((c) => {
+    const opt = document.createElement('option')
+    opt.value = `${c.group.id}\u0000${c.model.id}`
+    opt.textContent = `${c.group.name || c.group.id} / ${c.model.name || c.model.id}`
+    modelSelect.appendChild(opt)
+  })
+  body.appendChild(modelSelect)
+  const effortLabel = el('div', '', '思考强度')
+  effortLabel.style.marginTop = '12px'
+  body.appendChild(effortLabel)
+  const effortSelect = document.createElement('select')
+  effortSelect.style.width = '100%'
+  effortSelect.style.padding = '8px'
+  effortSelect.style.marginTop = '6px'
+  body.appendChild(effortSelect)
+  const fillEfforts = () => {
+    effortSelect.replaceChildren()
+    const hit = choices.find((c) => `${c.group.id}\u0000${c.model.id}` === modelSelect.value)
+    if (!hit) return
+    const efforts = hit.model.reasoning && Array.isArray(hit.model.reasoning.efforts) ? hit.model.reasoning.efforts : []
+    const def = document.createElement('option')
+    def.value = ''
+    def.textContent = hit.model.reasoning && hit.model.reasoning.defaultEffort
+      ? `默认强度（${hit.model.reasoning.defaultEffort}）` : '默认强度（自动）'
+    effortSelect.appendChild(def)
+    for (const e of efforts) {
+      const opt = document.createElement('option')
+      opt.value = e.id
+      opt.textContent = e.name || e.id
+      effortSelect.appendChild(opt)
+    }
+    const cur = models.current
+    if (cur && cur.provider === hit.group.id && cur.model === hit.model.id && cur.reasoningEffort) {
+      effortSelect.value = cur.reasoningEffort
+    }
+  }
+  const cur = models.current
+  if (cur) {
+    const key = `${cur.provider}\u0000${cur.model}`
+    if ([...modelSelect.options].some((o) => o.value === key)) modelSelect.value = key
+  }
+  modelSelect.addEventListener('change', fillEfforts)
+  fillEfforts()
+  const actions = el('div', 'setting-actions')
+  actions.style.marginTop = '14px'
+  actions.style.display = 'flex'
+  actions.style.justifyContent = 'flex-end'
+  actions.style.gap = '8px'
+  const cancel = el('button', 'btn small ghost', '取消')
+  cancel.type = 'button'
+  cancel.addEventListener('click', () => dialog.close())
+  const apply = el('button', 'btn small', '切换')
+  apply.type = 'button'
+  apply.addEventListener('click', () => {
+    const hit = choices.find((c) => `${c.group.id}\u0000${c.model.id}` === modelSelect.value)
+    if (!hit) return
+    dialog.close()
+    selectDetailModel(hit.group.id, hit.model.id, effortSelect.value || '')
+  })
+  actions.append(cancel, apply)
+  body.appendChild(actions)
+  dialog.appendChild(body)
+  dialog.addEventListener('close', () => dialog.remove())
+  document.body.appendChild(dialog)
+  dialog.showModal()
 }
 
 function mergeMessages(current, list) {
@@ -975,7 +1162,7 @@ function renderDetail(mode, beforeMetrics) {
   const messages = mergedDetailMessages()
   const moreOlder = !detail.reachedStart && detail.messages.size > 0
   let sig = `${moreOlder}|${detail.loadingOlder}|${detail.truncated}|${detail.source}|${detail.sessionId}|${detail.banner}|`
-  for (const m of messages) sig += `${m.id || m.seq}|${m.role}|${m.pending ? 'P' : 'D'}|${m.echoState || ''}|${m.echoError || ''}|${m.text}\n`
+  for (const m of messages) sig += `${m.id || m.seq}|${m.role}|${m.pending ? 'P' : 'D'}|${m.echoState || ''}|${m.echoError || ''}|${JSON.stringify(m.files || [])}|${m.text}\n`
   if (sig === detailSignature) {
     if (mode === 'bottom') scroll.scrollTop = scroll.scrollHeight
     else if (mode === 'preserve') scroll.scrollTop = metricsBefore.top + (scroll.scrollHeight - metricsBefore.height)
@@ -1025,6 +1212,31 @@ function echoLabel(state) {
   }
 }
 
+function formatFileSize(bytes) {
+  const n = Number(bytes) || 0
+  if (n < 1024) return `${n} B`
+  let v = n / 1024
+  if (v < 1024) return `${v.toFixed(1)} KB`
+  v /= 1024
+  if (v < 1024) return `${v.toFixed(1)} MB`
+  return `${(v / 1024).toFixed(2)} GB`
+}
+
+function downloadDetailFile(ref) {
+  if (!detail) return
+  const params = new URLSearchParams({ source: detail.source, sessionId: detail.sessionId })
+  if (ref && ref.attachmentId) params.set('attachmentId', ref.attachmentId)
+  else if (ref && ref.path) params.set('path', ref.path)
+  else return
+  const a = document.createElement('a')
+  a.href = `/api/mobile/file?${params.toString()}`
+  a.download = (ref && ref.name) || 'download'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  setTimeout(() => a.remove(), 1000)
+}
+
 function buildMessageNode(m) {
   const mine = m.role === 'user'
   const wrap = el('div', `msg-row ${mine ? 'mine' : 'theirs'}`)
@@ -1042,8 +1254,15 @@ function buildMessageNode(m) {
   who.textContent = label
   wrap.appendChild(who)
   const bubble = el('div', `msg-bubble ${mine ? 'user' : 'assistant'}`)
-  bubble.appendChild(renderMarkdown(m.text))
+  if (m.text) bubble.appendChild(renderMarkdown(m.text))
   wrap.appendChild(bubble)
+  for (const f of m.files || []) {
+    const btn = el('button', 'btn small ghost', `📎 ${f.name || '附件'}${f.bytes ? ` · ${formatFileSize(f.bytes)}` : ''} · 点击下载`)
+    btn.type = 'button'
+    btn.style.marginTop = '4px'
+    btn.addEventListener('click', () => downloadDetailFile({ attachmentId: f.attachmentId, name: f.name }))
+    wrap.appendChild(btn)
+  }
   const failed = m.local && (m.echoState === 'failed' || m.echoState === 'unknown')
   if (failed) {
     const state = el('div', `msg-state ${m.echoState === 'unknown' ? 'warn-text' : 'bad-text'}`)
@@ -1400,6 +1619,7 @@ function wireUi() {
   }
   $('btn-detail-back').addEventListener('click', closeDetail)
   $('detail-send').addEventListener('click', () => sendDetailMessage())
+  $('detail-model').addEventListener('click', openDetailModelPicker)
   $('detail-input').addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {

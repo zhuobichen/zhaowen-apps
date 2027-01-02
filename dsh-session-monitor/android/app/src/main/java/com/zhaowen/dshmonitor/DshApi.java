@@ -68,6 +68,56 @@ public class DshApi {
         public String localRequestId = "";
         public String localState = "";
         public String localError = "";
+        public final List<FileRef> files = new ArrayList<>();
+    }
+
+    public static class FileRef {
+        public String attachmentId = "";
+        public String name = "";
+        public long bytes;
+    }
+
+    public static class ModelEffort {
+        public String id = "";
+        public String name = "";
+    }
+
+    public static class ModelChoice {
+        public String providerId = "";
+        public String providerName = "";
+        public String modelId = "";
+        public String modelName = "";
+        public String defaultEffort = "";
+        public final List<ModelEffort> efforts = new ArrayList<>();
+    }
+
+    public static class ModelGroup {
+        public String id = "";
+        public String name = "";
+        public final List<ModelChoice> models = new ArrayList<>();
+    }
+
+    public static class ModelSelection {
+        public String provider = "";
+        public String model = "";
+        public String reasoningEffort = "";
+    }
+
+    public static class ModelsResult {
+        public boolean ok;
+        public boolean bridgeAvailable;
+        public String error = "";
+        public String code = "";
+        public ModelSelection current;
+        public final List<ModelGroup> groups = new ArrayList<>();
+        public final List<String> failures = new ArrayList<>();
+    }
+
+    public static class SelectModelResult {
+        public boolean ok;
+        public String error = "";
+        public String code = "";
+        public ModelSelection selected;
     }
 
     public static class Progress {
@@ -365,7 +415,7 @@ public class DshApi {
                         JSONObject o = arr.getJSONObject(i);
                         HistoryMessage m = parseHistoryMessage(o);
                         m.pending = false;
-                        if (!m.text.isEmpty() && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
+                        if ((!m.text.isEmpty() || !m.files.isEmpty()) && ("user".equals(m.role) || "assistant".equals(m.role))) result.messages.add(m);
                     }
                 }
                 JSONArray pendingArr = obj.optJSONArray("pending");
@@ -374,7 +424,7 @@ public class DshApi {
                         JSONObject o = pendingArr.getJSONObject(i);
                         HistoryMessage m = parseHistoryMessage(o);
                         m.pending = true;
-                        if (!m.text.isEmpty() && "user".equals(m.role)) result.pending.add(m);
+                        if ((!m.text.isEmpty() || !m.files.isEmpty()) && "user".equals(m.role)) result.pending.add(m);
                     }
                 }
                 JSONObject progressObj = obj.optJSONObject("progress");
@@ -401,6 +451,18 @@ public class DshApi {
         m.msgId = o.optString("msgId", "");
         m.rpcId = o.optString("rpcId", "");
         m.pending = o.optBoolean("pending", false);
+        JSONArray files = o.optJSONArray("files");
+        if (files != null) {
+            for (int i = 0; i < files.length(); i++) {
+                JSONObject f = files.optJSONObject(i);
+                if (f == null) continue;
+                FileRef ref = new FileRef();
+                ref.attachmentId = f.optString("attachmentId", "");
+                ref.name = f.optString("name", "");
+                ref.bytes = f.optLong("bytes", 0);
+                if (!ref.attachmentId.isEmpty()) m.files.add(ref);
+            }
+        }
         return m;
     }
 
@@ -674,6 +736,165 @@ public class DshApi {
             while ((line = br.readLine()) != null) sb.append(line).append('\n');
         }
         return sb.toString();
+    }
+
+    public static String fileDownloadUrl(String base, String source, String sessionId, String attachmentId, String path) throws Exception {
+        String q = "/api/mobile/file?source=" + URLEncoder.encode(source == null ? "dsh" : source, "UTF-8")
+                + "&sessionId=" + URLEncoder.encode(sessionId == null ? "" : sessionId, "UTF-8");
+        if (attachmentId != null && !attachmentId.isEmpty()) {
+            q += "&attachmentId=" + URLEncoder.encode(attachmentId, "UTF-8");
+        } else {
+            q += "&path=" + URLEncoder.encode(path == null ? "" : path, "UTF-8");
+        }
+        return base + q;
+    }
+
+    private static ModelSelection parseSelection(JSONObject o) {
+        if (o == null) return null;
+        ModelSelection s = new ModelSelection();
+        s.provider = o.optString("provider", "");
+        s.model = o.optString("model", "");
+        s.reasoningEffort = o.optString("reasoningEffort", "");
+        return (s.provider.isEmpty() || s.model.isEmpty()) ? null : s;
+    }
+
+    public static ModelsResult fetchModels(List<String> servers, String token, String source, String sessionId) {
+        ModelsResult result = new ModelsResult();
+        if (servers == null || servers.isEmpty()) {
+            result.error = "未配置电脑地址";
+            return result;
+        }
+        String lastError = "连不上电脑";
+        for (String base : servers) {
+            HttpURLConnection c = null;
+            try {
+                String q = "/api/mobile/models?source=" + URLEncoder.encode(source == null ? "dsh" : source, "UTF-8")
+                        + "&sessionId=" + URLEncoder.encode(sessionId == null ? "" : sessionId, "UTF-8");
+                c = (HttpURLConnection) new URL(base + q).openConnection();
+                c.setConnectTimeout(3000);
+                c.setReadTimeout(20000);
+                c.setRequestMethod("GET");
+                c.setRequestProperty("Authorization", "Bearer " + token);
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    lastError = "HTTP " + code + " · " + base;
+                    continue;
+                }
+                JSONObject obj = new JSONObject(readAll(c.getInputStream()));
+                result.ok = obj.optBoolean("ok", false);
+                result.bridgeAvailable = obj.optBoolean("bridgeAvailable", false);
+                result.error = obj.optString("error", "");
+                result.code = obj.optString("code", "");
+                result.current = parseSelection(obj.optJSONObject("current"));
+                JSONArray groups = obj.optJSONArray("groups");
+                if (groups != null) {
+                    for (int i = 0; i < groups.length(); i++) {
+                        JSONObject g = groups.optJSONObject(i);
+                        if (g == null) continue;
+                        ModelGroup group = new ModelGroup();
+                        group.id = g.optString("id", "");
+                        group.name = g.optString("name", group.id);
+                        JSONArray models = g.optJSONArray("models");
+                        if (models != null) {
+                            for (int j = 0; j < models.length(); j++) {
+                                JSONObject m = models.optJSONObject(j);
+                                if (m == null) continue;
+                                ModelChoice choice = new ModelChoice();
+                                choice.providerId = group.id;
+                                choice.providerName = group.name;
+                                choice.modelId = m.optString("id", "");
+                                choice.modelName = m.optString("name", choice.modelId);
+                                JSONObject reasoning = m.optJSONObject("reasoning");
+                                if (reasoning != null) {
+                                    choice.defaultEffort = reasoning.optString("defaultEffort", "");
+                                    JSONArray efforts = reasoning.optJSONArray("efforts");
+                                    if (efforts != null) {
+                                        for (int k = 0; k < efforts.length(); k++) {
+                                            JSONObject e = efforts.optJSONObject(k);
+                                            if (e == null) continue;
+                                            ModelEffort effort = new ModelEffort();
+                                            effort.id = e.optString("id", "");
+                                            effort.name = e.optString("name", effort.id);
+                                            if (!effort.id.isEmpty()) choice.efforts.add(effort);
+                                        }
+                                    }
+                                }
+                                if (!choice.modelId.isEmpty()) group.models.add(choice);
+                            }
+                        }
+                        if (!group.models.isEmpty()) result.groups.add(group);
+                    }
+                }
+                JSONArray failures = obj.optJSONArray("failures");
+                if (failures != null) {
+                    for (int i = 0; i < failures.length(); i++) {
+                        JSONObject f = failures.optJSONObject(i);
+                        if (f != null) result.failures.add(f.optString("name", f.optString("id", "模型来源")) + "：" + f.optString("message", "不可用"));
+                    }
+                }
+                return result;
+            } catch (Exception e) {
+                String msg = e.getMessage();
+                lastError = (msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg) + " · " + base;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        result.error = lastError;
+        return result;
+    }
+
+    public static SelectModelResult selectModel(List<String> servers, String token, String source, String sessionId,
+                                                String provider, String model, String reasoningEffort) {
+        SelectModelResult result = new SelectModelResult();
+        if (servers == null || servers.isEmpty()) {
+            result.error = "未配置电脑地址";
+            return result;
+        }
+        String lastError = "连不上电脑";
+        for (String base : servers) {
+            HttpURLConnection c = null;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("source", source == null ? "dsh" : source);
+                payload.put("sessionId", sessionId == null ? "" : sessionId);
+                payload.put("provider", provider == null ? "" : provider);
+                payload.put("model", model == null ? "" : model);
+                payload.put("reasoningEffort", reasoningEffort == null ? "" : reasoningEffort);
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                c = (HttpURLConnection) new URL(base + "/api/mobile/select-model").openConnection();
+                c.setConnectTimeout(4000);
+                c.setReadTimeout(20000);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setRequestProperty("Authorization", "Bearer " + token);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                c.setFixedLengthStreamingMode(bytes.length);
+                try (java.io.OutputStream out = c.getOutputStream()) {
+                    out.write(bytes);
+                }
+                int code = c.getResponseCode();
+                InputStream stream = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                String body = stream == null ? "" : readAll(stream);
+                JSONObject obj = null;
+                try { obj = new JSONObject(body); } catch (Exception ignored) { }
+                if (obj != null) {
+                    result.ok = code >= 200 && code < 300 && obj.optBoolean("ok", false);
+                    result.error = obj.optString("error", "");
+                    result.code = obj.optString("code", "");
+                    result.selected = parseSelection(obj.optJSONObject("selected"));
+                    if (result.ok || code < 500) return result;
+                }
+                lastError = "HTTP " + code + " · " + base;
+            } catch (Exception e) {
+                String msg = e.getMessage();
+                lastError = (msg == null || msg.isEmpty() ? e.getClass().getSimpleName() : msg) + " · " + base;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        }
+        result.error = lastError;
+        return result;
     }
 
     public static String kindLabel(String reason) {

@@ -91,14 +91,72 @@ export function createBridgeHandler(ctx, token) {
       sendJson(res, 200, { ok: true, service: 'dsh-session-monitor-bridge' })
       return
     }
-    if (method !== 'POST' || req.url !== '/send') {
-      sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: '没有这个路由' })
-      return
-    }
     const header = String(req.headers.authorization || '')
     const expected = `Bearer ${token}`
     if (!safeEqual(header, expected)) {
       sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: '令牌不正确' })
+      return
+    }
+    if (method === 'GET' && req.url === '/models') {
+      const controller = typeof ctx.get === 'function' ? ctx.get('modelController') : ctx.modelController
+      if (!controller || typeof controller.catalog !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'MODEL_CATALOG_UNAVAILABLE', error: '当前 DSH 没有模型目录服务' })
+        return
+      }
+      try {
+        const catalog = await controller.catalog()
+        sendJson(res, 200, { ok: true, catalog })
+      } catch (error) {
+        sendJson(res, 503, {
+          ok: false,
+          code: error && error.code ? error.code : 'MODEL_CATALOG_FAILED',
+          error: error && error.message ? error.message : String(error),
+        })
+      }
+      return
+    }
+    if (method === 'POST' && req.url === '/select-model') {
+      let input
+      try {
+        input = await readBody(req)
+      } catch (error) {
+        sendJson(res, 400, { ok: false, code: error.code || 'BAD_REQUEST', error: error.message })
+        return
+      }
+      const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+      const provider = typeof input.provider === 'string' ? input.provider.trim() : ''
+      const model = typeof input.model === 'string' ? input.model.trim() : ''
+      const reasoningEffort = typeof input.reasoningEffort === 'string' ? input.reasoningEffort.trim() : ''
+      if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId) || !provider || provider.length > 200 || !model || model.length > 300 || /[\x00-\x1f]/.test(provider + model + reasoningEffort)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_SELECTION', error: '模型参数不合法' })
+        return
+      }
+      if (!ctx.sessionController || typeof ctx.sessionController.selectModel !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'MODEL_SELECT_UNAVAILABLE', error: '当前 DSH 没有模型选择接口' })
+        return
+      }
+      try {
+        const result = await ctx.sessionController.selectModel({
+          sessionId,
+          provider,
+          model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+        })
+        sendJson(res, 200, {
+          ok: true,
+          selected: result && result.selected ? result.selected : { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) },
+        })
+      } catch (error) {
+        sendJson(res, 400, {
+          ok: false,
+          code: error && error.code ? error.code : 'MODEL_SELECT_FAILED',
+          error: error && error.message ? error.message : String(error),
+        })
+      }
+      return
+    }
+    if (method !== 'POST' || req.url !== '/send') {
+      sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: '没有这个路由' })
       return
     }
     let body

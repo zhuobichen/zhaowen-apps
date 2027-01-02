@@ -81,6 +81,7 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         prefs = new Prefs(this);
+        if (!SendStore.pending(this).isEmpty()) SendQueueService.start(this);
         pill = findViewById(R.id.pill);
         banner = findViewById(R.id.banner);
         countRunning = findViewById(R.id.countRunning);

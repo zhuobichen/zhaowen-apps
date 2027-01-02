@@ -15,7 +15,9 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { codexHome } from './codex.js'
-import { createSender, validateSendRequest } from './send.js'
+import { createSender, validateSendRequest, callDshBridge } from './send.js'
+import { resolveSessionFile } from './history.js'
+import { DshMetadata, dshHomeFromSessionsRoot } from './dsh-meta.js'
 import { DeviceStore, rolePermissions } from './devices.js'
 import { ReceiptStore } from './receipts.js'
 import { CompletionFeed } from './completions.js'
@@ -201,6 +203,22 @@ function getSender() {
     })
   }
   return sender
+}
+
+function currentDshHome() {
+  if (sessionsRoot) return dshHomeFromSessionsRoot(sessionsRoot)
+  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+}
+
+function bridgeCall(opts) {
+  return callDshBridge({
+    appDataDir: appDataDir(),
+    dshHome: currentDshHome(),
+    pathname: opts.pathname,
+    method: opts.method || 'GET',
+    body: opts.body ?? null,
+    timeoutMs: opts.timeoutMs || 20000,
+  })
 }
 
 function broadcastSnapshot() {
@@ -633,6 +651,170 @@ export function createHttpServer(token, version = '0.0.0') {
         if (rpcMap.size > 0) receiptsStore.reconcile(sessionId, rpcMap)
       }
       sendJson(res, 200, result)
+      return
+    }
+    // 手机端文件传输通道：只放行本会话对话里出现过的附件 / 本地 Markdown 链接
+    if (method === 'GET' && url.pathname === '/api/mobile/file') {
+      if (!perms.read) {
+        fail(403, 'FORBIDDEN', '该设备没有下载文件的权限')
+        return
+      }
+      const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
+      const sessionId = url.searchParams.get('sessionId') || ''
+      const attachmentId = url.searchParams.get('attachmentId') || ''
+      const filePath = url.searchParams.get('path') || ''
+      let file
+      try {
+        file = resolveSessionFile({
+          source,
+          sessionsRoot,
+          codexRoot: lastSnapshot?.codexRoot || codexHome(),
+          sessionId,
+          attachmentId,
+          filePath,
+        })
+      } catch (error) {
+        file = { ok: false, code: 'FILE_RESOLVE_FAILED', error: error && error.message ? error.message : String(error) }
+      }
+      if (!file || !file.ok) {
+        sendJson(res, file && file.code === 'FILE_NOT_FOUND' ? 404 : 400, {
+          ok: false,
+          code: (file && file.code) || 'FILE_NOT_FOUND',
+          error: (file && file.error) || '文件不可下载',
+        })
+        return
+      }
+      let st
+      try {
+        st = fs.statSync(file.path)
+        if (!st.isFile()) throw new Error('not a file')
+      } catch {
+        fail(404, 'FILE_NOT_FOUND', '文件不存在或不可读')
+        return
+      }
+      const name = String(file.name || path.basename(file.path) || 'download').replace(/[\r\n"]/g, '_')
+      const headers = {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="download"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'cache-control': 'no-store',
+        'accept-ranges': 'bytes',
+      }
+      let start = 0
+      let end = st.size - 1
+      let status = 200
+      const range = String(req.headers.range || '')
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range)
+      if (m && st.size > 0) {
+        if (m[1] === '' && m[2] !== '') {
+          start = Math.max(0, st.size - Number(m[2]))
+        } else {
+          start = Number(m[1] || 0)
+          if (m[2] !== '') end = Math.min(st.size - 1, Number(m[2]))
+        }
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || start >= st.size) {
+          res.writeHead(416, { 'content-range': `bytes */${st.size}` })
+          res.end()
+          return
+        }
+        status = 206
+        headers['content-range'] = `bytes ${start}-${end}/${st.size}`
+      }
+      headers['content-length'] = String(Math.max(0, end - start + 1))
+      res.writeHead(status, headers)
+      if (st.size === 0) {
+        res.end()
+        return
+      }
+      const stream = fs.createReadStream(file.path, { start, end })
+      stream.on('error', () => {
+        try { res.destroy() } catch { /* ignore */ }
+      })
+      res.on('close', () => stream.destroy())
+      stream.pipe(res)
+      return
+    }
+    // 手机端模型目录 + 当前会话模型（与 DSH WebUI 使用同一 modelController / sessionController）
+    if (method === 'GET' && url.pathname === '/api/mobile/models') {
+      if (!perms.read) {
+        fail(403, 'FORBIDDEN', '该设备没有读取模型的权限')
+        return
+      }
+      const source = url.searchParams.get('source') === 'codex' ? 'codex' : 'dsh'
+      const sessionId = url.searchParams.get('sessionId') || ''
+      if (source !== 'dsh') {
+        sendJson(res, 200, { ok: false, code: 'UNSUPPORTED_SOURCE', error: '目前只支持切换 DSH 会话的模型' })
+        return
+      }
+      const metadata = new DshMetadata({ dshHome: currentDshHome() })
+      metadata.refresh()
+      const current = metadata.modelSelectionOf(sessionId)
+      const bridged = await bridgeCall({ pathname: '/models' })
+      if (!bridged.ok) {
+        sendJson(res, 200, {
+          ok: true,
+          source,
+          sessionId,
+          current,
+          groups: [],
+          bridgeAvailable: false,
+          code: bridged.code,
+          error: bridged.error || 'DSH 本地桥未运行；安装并重启 DSH 后可切换模型',
+        })
+        return
+      }
+      const catalog = bridged.catalog && typeof bridged.catalog === 'object' ? bridged.catalog : {}
+      sendJson(res, 200, {
+        ok: true,
+        source,
+        sessionId,
+        current,
+        groups: Array.isArray(catalog.groups) ? catalog.groups : [],
+        failures: Array.isArray(catalog.failures) ? catalog.failures : [],
+        default: catalog.default || null,
+        bridgeAvailable: true,
+      })
+      return
+    }
+    if (method === 'POST' && url.pathname === '/api/mobile/select-model') {
+      if (!perms.send) {
+        fail(403, 'FORBIDDEN', '该设备没有切换模型的权限（需要「可发送」权限）')
+        return
+      }
+      const body = await readJsonBody(req)
+      const source = body && body.source === 'codex' ? 'codex' : (body && body.source === 'dsh' ? 'dsh' : '')
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+      const provider = typeof body?.provider === 'string' ? body.provider.trim() : ''
+      const model = typeof body?.model === 'string' ? body.model.trim() : ''
+      const reasoningEffort = typeof body?.reasoningEffort === 'string' ? body.reasoningEffort.trim() : ''
+      if (source !== 'dsh') {
+        sendJson(res, 400, { ok: false, code: 'UNSUPPORTED_SOURCE', error: '目前只支持切换 DSH 会话的模型' })
+        return
+      }
+      if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId) || !provider || provider.length > 200 || !model || model.length > 300 || /[\x00-\x1f]/.test(provider + model + reasoningEffort)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_SELECTION', error: '模型参数不合法' })
+        return
+      }
+      const bridged = await bridgeCall({
+        pathname: '/select-model',
+        method: 'POST',
+        body: {
+          sessionId,
+          provider,
+          model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+        },
+        timeoutMs: 20000,
+      })
+      if (!bridged.ok) {
+        sendJson(res, 400, {
+          ok: false,
+          code: bridged.code || 'MODEL_SELECT_FAILED',
+          error: bridged.error || '切换模型失败（需要桥插件运行且会话可用）',
+        })
+        return
+      }
+      const selected = bridged.selected || { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+      sendJson(res, 200, { ok: true, sessionId, selected })
       return
     }
     // 发送回执查询

@@ -28,6 +28,10 @@ import java.util.regex.Pattern;
  */
 public class MarkdownRenderer {
 
+    public interface LinkHandler {
+        void onLink(String url);
+    }
+
     private static class Seg {
         String text;
         boolean bold;
@@ -46,6 +50,10 @@ public class MarkdownRenderer {
     private static final Pattern NUMBERED = Pattern.compile("^(\\s*)(\\d+)[.)]\\s+(.*)$");
 
     public static CharSequence render(Context ctx, String markdown) {
+        return render(ctx, markdown, null);
+    }
+
+    public static CharSequence render(Context ctx, String markdown, LinkHandler linkHandler) {
         int ink = ctx.getColor(R.color.ink);
         int ink2 = ctx.getColor(R.color.ink2);
         int ink3 = ctx.getColor(R.color.ink3);
@@ -215,6 +223,10 @@ public class MarkdownRenderer {
                 final String url = seg.url;
                 sb.setSpan(new ClickableSpan() {
                     @Override public void onClick(View widget) {
+                        if (linkHandler != null) {
+                            linkHandler.onLink(url);
+                            return;
+                        }
                         try {
                             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

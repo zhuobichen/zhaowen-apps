@@ -345,6 +345,25 @@ export function dshTextFromBlocks(blocks) {
   return out.join('\n').trim()
 }
 
+/** Only durable file attachment metadata; never returns local storage paths. */
+export function dshFilesFromBlocks(blocks) {
+  if (!Array.isArray(blocks)) return []
+  const out = []
+  const seen = new Set()
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object' || block.type !== 'file') continue
+    const attachment = block.attachment && typeof block.attachment === 'object' ? block.attachment : null
+    if (!attachment) continue
+    const id = typeof attachment.attachmentId === 'string' ? attachment.attachmentId : ''
+    if (!/^sha256:[0-9a-f]{64}$/i.test(id) || seen.has(id)) continue
+    const name = typeof attachment.name === 'string' && attachment.name.trim() ? attachment.name.split(/[\\/]/).pop().trim() : id.slice(7, 19)
+    const bytes = Number.isFinite(attachment.bytes) ? Math.max(0, attachment.bytes) : 0
+    seen.add(id)
+    out.push({ attachmentId: id.toLowerCase(), name, bytes })
+  }
+  return out
+}
+
 /**
  * Extract a dialog message from a DSH event; null for everything except
  * ordinary user text and final assistant text.
@@ -359,18 +378,39 @@ export function dshDialogFromEvent(ev) {
     // DSH injects skills/time/context as user/message with other source kinds.
     // Only real human input (including prompts relayed via the bridge) counts.
     if (source && source.kind !== 'user') return null
-    const text = dshTextFromBlocks(data.content ?? data.message?.content)
-    if (!text) return null
-    return { role: 'user', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}`, msgId: typeof data.id === 'string' ? data.id : null, rpcId: source && typeof source.rpcId === 'string' ? source.rpcId : null }
+    const blocks = data.content ?? data.message?.content
+    const text = dshTextFromBlocks(blocks)
+    const files = dshFilesFromBlocks(blocks)
+    if (!text && files.length === 0) return null
+    return {
+      role: 'user',
+      text: text.slice(0, MAX_MESSAGE_CHARS),
+      ...(files.length ? { files } : {}),
+      at,
+      seq: Number.isFinite(ev.seq) ? ev.seq : null,
+      id: `dsh:${ev.seq ?? ''}`,
+      msgId: typeof data.id === 'string' ? data.id : null,
+      rpcId: source && typeof source.rpcId === 'string' ? source.rpcId : null,
+    }
   }
   if (ev.type === 'assistant/message') {
     // 被替换/压缩的 assistant 表面消息不属于当前 WebUI 对话
     if (ev.surfaceOp !== undefined && ev.surfaceOp !== 'append') return null
     const message = data.message && typeof data.message === 'object' ? data.message : data
     const text = dshTextFromBlocks(message.content)
-    if (!text) return null
+    const files = dshFilesFromBlocks(message.content)
+    if (!text && files.length === 0) return null
     const messageId = typeof data.id === 'string' ? data.id : (typeof message.id === 'string' ? message.id : null)
-    return { role: 'assistant', text: text.slice(0, MAX_MESSAGE_CHARS), at, seq: Number.isFinite(ev.seq) ? ev.seq : null, id: `dsh:${ev.seq ?? ''}`, msgId: messageId, rpcId: null }
+    return {
+      role: 'assistant',
+      text: text.slice(0, MAX_MESSAGE_CHARS),
+      ...(files.length ? { files } : {}),
+      at,
+      seq: Number.isFinite(ev.seq) ? ev.seq : null,
+      id: `dsh:${ev.seq ?? ''}`,
+      msgId: messageId,
+      rpcId: null,
+    }
   }
   return null
 }
@@ -571,6 +611,203 @@ export function readCodexHistory({ codexRoot, sessionId, limit, before } = {}) {
     }
   } catch (error) {
     return { ok: false, code: 'HISTORY_READ_FAILED', error: error && error.message ? error.message : String(error) }
+  }
+}
+
+/* ---------------- 会话内文件引用 / 下载通道 ---------------- */
+
+const FILE_REF_CACHE = new Map()
+const MAX_FILE_REF_SCAN_BYTES = 128 * 1024 * 1024
+
+function pathKey(value) {
+  try {
+    const resolved = path.resolve(value)
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  } catch {
+    return ''
+  }
+}
+
+function normalizeLinkTarget(raw) {
+  let target = String(raw || '').trim()
+  if (!target) return ''
+  if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1).trim()
+  if (!target || target.startsWith('#') || /^(https?:|mailto:|tel:|data:)/i.test(target)) return ''
+  if (/^file:/i.test(target)) {
+    try {
+      const url = new URL(target)
+      target = decodeURIComponent(url.pathname)
+      if (/^\/[A-Za-z]:/.test(target)) target = target.slice(1)
+    } catch {
+      return ''
+    }
+  } else {
+    try {
+      if (/%[0-9A-Fa-f]{2}/.test(target)) target = decodeURIComponent(target)
+    } catch {
+      /* 保留原文 */
+    }
+  }
+  // 去掉系统约定的 #L24 / #L24-L30 行号锚点（只去掉不含路径分隔符的尾部片段）
+  const hash = target.lastIndexOf('#')
+  if (hash > 0) {
+    const after = target.slice(hash + 1)
+    if (!/[\\/]/.test(after)) target = target.slice(0, hash)
+  }
+  // Windows 盘符路径里的 / 统一成 \，其它交给 path.resolve
+  if (/^[A-Za-z]:[\\/]/.test(target)) target = target.replace(/\//g, '\\')
+  try {
+    if (!path.isAbsolute(target)) return ''
+    return path.resolve(target)
+  } catch {
+    return ''
+  }
+}
+
+/** 从一段 Markdown 文本里取出本地文件链接（http/mailto 等外链跳过）。 */
+export function extractLocalFileLinks(text) {
+  const out = new Set()
+  if (typeof text !== 'string' || !text) return []
+  const re = /!?\[[^\]\n]{0,300}\]\(\s*<?([^)\n>]+)>?\s*\)/g
+  let match
+  while ((match = re.exec(text)) !== null) {
+    const normalized = normalizeLinkTarget(match[1])
+    if (normalized) out.add(normalized)
+  }
+  return [...out]
+}
+
+function collectDshFileRefs(file) {
+  let st
+  try { st = fs.statSync(file) } catch { return null }
+  const key = `${file}|${st.size}|${st.mtimeMs}`
+  if (FILE_REF_CACHE.has(key)) return FILE_REF_CACHE.get(key)
+  const result = { paths: new Set(), attachments: new Map() }
+  if (st.size > MAX_FILE_REF_SCAN_BYTES) return result
+  let buf
+  try { buf = fs.readFileSync(file) } catch { return result }
+  let frames = scanZstdFrames(buf).frames
+  if (frames.length === 0) frames = scanFramesTolerant(buf)
+  for (const frame of frames) {
+    let text
+    try { text = decodeFrame(buf.subarray(frame.start, frame.end)) } catch { continue }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      let ev
+      try { ev = JSON.parse(line) } catch { continue }
+      if (ev.type !== 'user/message' && ev.type !== 'assistant/message') continue
+      const msg = dshDialogFromEvent(ev)
+      if (!msg) continue
+      for (const f of msg.files || []) result.attachments.set(f.attachmentId, f)
+      for (const p of extractLocalFileLinks(msg.text)) result.paths.add(pathKey(p))
+    }
+  }
+  if (FILE_REF_CACHE.size > 24) FILE_REF_CACHE.delete(FILE_REF_CACHE.keys().next().value)
+  FILE_REF_CACHE.set(key, result)
+  return result
+}
+
+function collectCodexFileRefs(codexRoot, sessionId) {
+  const file = findCodexFile(codexRoot, sessionId)
+  if (!file) return null
+  let st
+  try { st = fs.statSync(file) } catch { return null }
+  const key = `codex|${file}|${st.size}|${st.mtimeMs}`
+  if (FILE_REF_CACHE.has(key)) return FILE_REF_CACHE.get(key)
+  const result = { paths: new Set(), attachments: new Map() }
+  try {
+    const size = st.size
+    const start = Math.max(0, size - MAX_FILE_REF_SCAN_BYTES)
+    const fd = fs.openSync(file, 'r')
+    const length = size - start
+    const buf = Buffer.alloc(length)
+    let read = 0
+    while (read < length) {
+      const n = fs.readSync(fd, buf, read, length - read, start + read)
+      if (n <= 0) break
+      read += n
+    }
+    fs.closeSync(fd)
+    let text = buf.subarray(0, read).toString('utf8')
+    if (start > 0) {
+      const nl = text.indexOf('\n')
+      text = nl >= 0 ? text.slice(nl + 1) : ''
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      let record
+      try { record = JSON.parse(line) } catch { continue }
+      const msg = codexDialogFromRecord(record)
+      if (!msg) continue
+      for (const p of extractLocalFileLinks(msg.text)) result.paths.add(pathKey(p))
+    }
+  } catch {
+    /* 空引用集合 */
+  }
+  if (FILE_REF_CACHE.size > 24) FILE_REF_CACHE.delete(FILE_REF_CACHE.keys().next().value)
+  FILE_REF_CACHE.set(key, result)
+  return result
+}
+
+/**
+ * 解析一个下载请求：只允许下载“本会话对话里真实出现过的文件”（附件或 Markdown 本地链接），
+ * 不接受任意路径，避免设备凭据变成整台电脑的文件读取器。
+ */
+export function resolveSessionFile({ source, sessionsRoot, codexRoot, sessionId, attachmentId, filePath } = {}) {
+  if (source === 'codex') {
+    if (attachmentId) return { ok: false, code: 'FILE_NOT_REFERENCED', error: 'Codex 会话没有附件文件' }
+    const refs = collectCodexFileRefs(codexRoot, sessionId)
+    if (!refs) return { ok: false, code: 'SESSION_NOT_FOUND', error: 'Codex 会话不存在' }
+    const requested = normalizeLinkTarget(filePath)
+    if (!requested || !refs.paths.has(pathKey(requested))) {
+      return { ok: false, code: 'FILE_NOT_REFERENCED', error: '该文件不在本会话对话中' }
+    }
+    try {
+      const st = fs.statSync(requested)
+      if (!st.isFile()) return { ok: false, code: 'NOT_A_FILE', error: '目标不是文件' }
+      return { ok: true, path: requested, name: path.basename(requested), bytes: st.size }
+    } catch {
+      return { ok: false, code: 'FILE_NOT_FOUND', error: '文件不存在或不可读' }
+    }
+  }
+  if (source !== 'dsh' && source) return { ok: false, code: 'UNKNOWN_SOURCE', error: '未知的会话来源' }
+  const found = findDshSessionFile(sessionsRoot, sessionId)
+  if (!found) return { ok: false, code: 'SESSION_NOT_FOUND', error: 'DSH 会话不存在' }
+  const refs = collectDshFileRefs(found.file)
+  if (!refs) return { ok: false, code: 'SESSION_NOT_FOUND', error: 'DSH 会话不可读' }
+  if (attachmentId) {
+    const id = String(attachmentId).toLowerCase()
+    if (!/^sha256:[0-9a-f]{64}$/.test(id)) return { ok: false, code: 'INVALID_ATTACHMENT', error: '附件编号不合法' }
+    const info = refs.attachments.get(id)
+    if (!info) return { ok: false, code: 'FILE_NOT_REFERENCED', error: '该附件不属于本会话' }
+    const hex = id.slice(7)
+    const dshHome = dshHomeFromSessionsRoot(sessionsRoot)
+    const candidates = [
+      path.join(dshHome, 'attachments', 'v1', 'file-objects', hex.slice(0, 2), hex),
+      path.join(dshHome, 'attachments', 'v1', 'files', hex.slice(0, 2), hex, info.name),
+    ]
+    for (const candidate of candidates) {
+      try {
+        const st = fs.statSync(candidate)
+        if (!st.isFile()) continue
+        return { ok: true, path: candidate, name: info.name || path.basename(candidate), bytes: st.size, attachmentId: id }
+      } catch {
+        /* 下一个候选 */
+      }
+    }
+    return { ok: false, code: 'FILE_NOT_FOUND', error: '附件文件不存在或尚未落盘' }
+  }
+  const requested = normalizeLinkTarget(filePath)
+  if (!requested) return { ok: false, code: 'INVALID_PATH', error: '文件路径不合法' }
+  if (!refs.paths.has(pathKey(requested))) {
+    return { ok: false, code: 'FILE_NOT_REFERENCED', error: '该文件不在本会话对话中，不能下载' }
+  }
+  try {
+    const st = fs.statSync(requested)
+    if (!st.isFile()) return { ok: false, code: 'NOT_A_FILE', error: '目标不是文件' }
+    return { ok: true, path: requested, name: path.basename(requested), bytes: st.size }
+  } catch {
+    return { ok: false, code: 'FILE_NOT_FOUND', error: '文件不存在或不可读' }
   }
 }
 
