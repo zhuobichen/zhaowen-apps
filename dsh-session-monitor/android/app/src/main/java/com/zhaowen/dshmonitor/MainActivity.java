@@ -427,7 +427,7 @@ public class MainActivity extends AppCompatActivity {
                 base = urls.isEmpty() ? "" : urls.get(0);
             }
             labels[i] = (c.id.equals(activeId) ? "● " : "○ ") + (c.serverName.isEmpty() ? hostOf(base) : c.serverName)
-                    + " · " + roleLabel(c.role) + "\n" + base;
+                    + " · " + roleLabel(c.role) + " · " + hostOf(base);
             if (c.id.equals(activeId)) checked = i;
         }
         new MaterialAlertDialogBuilder(this)

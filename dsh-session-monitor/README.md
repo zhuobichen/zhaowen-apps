@@ -1,7 +1,7 @@
 # DSH / Codex 会话监视器
 
 > 观察 **DeepSeek Harness（DSH）和 Codex** 的会话状态：**哪些在运行、哪些刚刚完成；会话结束时弹一条通知**。
-> 状态观察保持只读；手机端可以按需查看**历史对话（文字与附件元数据）**，向指定会话发送文字、文件或相册图片，并长按选择复制消息文字。工具调用、工具结果、推理过程和系统注入内容不会进入手机历史接口。
+> 状态观察保持只读；手机端可以同时连接多台电脑并切换查看，按需查看**历史对话（文字与附件元数据）**，向指定会话发送文字、文件或相册图片，并长按选择复制消息文字。工具调用、工具结果、推理过程和系统注入内容不会进入手机历史接口。
 
 ## 做什么
 
@@ -15,6 +15,8 @@
 - **模型切换**：DSH 会话详情页提供与 WebUI 同源的模型目录（provider/model + reasoning effort），通过本地桥调用 `sessionController.selectModel` 切换当前会话模型并保存为默认选择。模型目录服务不可用时会显示桥未运行的提示。
 - **文件下载与预检**：会话中的附件（`file` / `image` 块）与助手文字里的本地 Markdown 文件链接都可点击下载。点击后先调用 `/api/mobile/file-info`：显示真实文件名、大小，并明确显示「允许下载（已通过本会话白名单）」或「不允许下载（原因 + 校验码）」，确认后才开始下载。下载中手机端和电脑端都实时显示进度与速度（KB/s、MB/s）；手机使用系统 DownloadManager 保存到 Downloads，退出 App 后仍继续下载。`/api/mobile/file` 只放行**该会话对话里真实出现过的文件**（附件 sha256 或本地链接白名单），支持 Range 传输。需要「可阅读」权限。
 - **手机上传文件 / 相册图片（支持多选）**：详情页输入框旁新增「附件」按钮，可一次从相册选多张图片（PNG / JPEG / WebP / GIF，单张 ≤50 MB）或多个文件（单个 ≤100 MB）；最多 **10 个附件**、合计 ≤100 MB。已选附件在输入框上方汇总显示，点击可逐个移除或清空。附件先复制到 App 私有 outbox，再随持久发送队列**合并成同一条消息**流式上传到当前 DSH 会话；退出详情页/切后台不会丢，失败会保留并重试。图片经 DSH 附件服务校验、归一化后作为 `image` 块进入会话，文件作为 `file` 块进入会话；历史中显示名称/大小/图片尺寸并可下载。上传需要「可发送」权限、DSH 本地桥以及 DSH 自带的 `fileUploads` 服务。
+- **多台电脑同时连接与切换**：手机可保存多台电脑（各自独立的地址、设备凭据、权限、快照、通知游标），后台服务同时轮询全部已连接电脑并分别发送完成通知；主页顶部新增「电脑：xxx ▾」切换器，点开即可切换查看哪台电脑，设置里可查看/添加/移除电脑。旧版单电脑配对自动迁移，无需重配对。
+- **DeepSeek 余额**：主页顶部显示当前电脑的 DeepSeek 余额（例如 `DeepSeek 余额 ¥7.23 · 3 分钟前`），每 15–30 秒刷新；数据来自该电脑 DSH 的 `dsh-balance` 插件落盘读数，监视器本身不访问余额 API、不读取 API key。电脑端窗口标题栏也显示余额。手机查看余额需要该电脑安装并加载 DSH 余额插件，且设备有「可阅读」权限。
 - **文字选择与复制**：手机端**长按任意消息气泡**打开「选择并复制文字」面板：可在只读文本中自由拖选，也可点「复制全文」一键复制到系统剪贴板；普通（无链接）气泡也支持系统原生长按选区。电脑端可直接拖选气泡内文字复制。
 - **可靠发送**：手机点发送时先把 `clientRequestId` 写入本地持久化队列，再由前台服务 `SendQueueService` 投递；立即退出详情页/切后台不会丢消息。连接不上电脑的消息会保留重试（幂等 requestId 避免重复）；返回「结果未知」的消息绝不自动重发。
 - **格式化对话**：手机上用户与助手文字按 Markdown 渲染（标题、粗体/斜体、行内代码、代码块、列表、引用、链接、表格等宽块），不再是一大段纯文本。
@@ -70,7 +72,9 @@
     - `GET /api/mobile/file-info?source=dsh|codex&sessionId=<id>&attachmentId=...` 或 `&path=...`：下载前预检。通过白名单时返回 `{ok:true, allowed:true, name, bytes, kind, check}`；未通过返回 HTTP 200 的 `{ok:true, allowed:false, code, error}`，客户端据此明确提示「不允许下载」，不会发起下载请求；需要「可阅读」权限。
     - 图片附件（`image` 块）从 `<DSH_HOME>/attachments/v1/objects/<sha256 前两位>/<sha256>` 读取；普通文件附件从 `file-objects/` 或 `files/<前缀>/<sha256>/<名字>` 读取。二者都只对当前会话历史中出现过的 `attachmentId` 放行。
     - `GET /api/mobile/models?source=dsh&sessionId=<id>`：返回当前模型（读投影缓存 `rows.modelSelection`）与 DSH `modelController.catalog()` 模型目录（provider/model/思考强度）。`POST /api/mobile/select-model` body `{source:"dsh", sessionId, provider, model, reasoningEffort?}`：调用 `sessionController.selectModel` 切换当前会话模型，需要「可发送」权限。
+    - `GET /api/mobile/balance`：返回当前电脑 DSH 余额插件读到的 DeepSeek 余额：`{ok, available, kind, amount, total, atMs, note, ageMs, line}`。数据来自 `<DSH_HOME>/plugins/dsh-balance/state.json`；未安装/未读取时 `available:false` 并在 `line` 说明原因。需要「可阅读」权限。
 - 本机管理接口（`/api/snapshot`、`/api/events`、`/api/prefs`、`/api/choose-root`、`/api/open-root`、`/api/quit`、`/api/pairing/code`、`/api/devices*`）只接受本机管理凭据，设备凭据一律 403。
+- 本机窗口的 `GET /api/balance` 返回同一份 DeepSeek 余额（仅本机窗口可访问），用于桌面窗口标题栏显示。
 - 每页 60 条，手机端顶部「加载更早消息」用 `before` 游标继续向前翻页，不丢早期对话；单条文本截断到 20000 字。Codex 历史只读最近 64MB，DSH 历史按需从后往前解析，避免为了看最后一屏解压整份大日志。
 - 对同一会话有发送中的请求时返回 `SESSION_BUSY`，避免手机重复点击造成重复投递；桥插件与监视器之间的超时已对齐（桥 30 秒、客户端 35 秒），桥侧超时返回 `UNKNOWN_DELIVERY` 而不是可重试的失败。
 
@@ -140,7 +144,7 @@ src/
   launcher.js       启动器：起服务 + 用 Edge/Chrome --app 开窗（已有实例则直接开窗）
   renderer/         index.html / style.css / app.js（无框架，暖纸配色 + 深色自适应）
 assets/             应用图标（scripts/make-icons.py 生成）
-test/                monitor.test.js / history.test.js / send.test.js / security.test.js / features.test.js（配对权限、回执幂等、事件游标、单/多附件上传与文件白名单），共 29 条单测
+test/                monitor.test.js / history.test.js / send.test.js / security.test.js / features.test.js（配对权限、回执幂等、事件游标、单/多附件上传、文件白名单与余额读取），共 30 条单测
 bridge/dsh-plugin/  DSH 本地发送桥（127.0.0.1 + Bearer，发送/模型/附件）
 启动.vbs / 启动.cmd   双击启动入口
 ```
@@ -172,6 +176,7 @@ python scripts/make-icons.py   # 重新生成图标（需要 Pillow）
 - **文件/图片上传也需要最新版桥插件**（v0.7.0+ 使用 `/send-attachments`，旧单附件 `/send-attachment` 保留兼容；依赖 DSH 的 `fileUploads` 服务）；未加载新桥时发送附件会失败并提示 `UPLOAD_UNAVAILABLE`，不会假装已发送。Codex 会话暂不支持上传附件；一次最多 10 个附件（协议上限 20）、合计 ≤100 MB。
     - 相册选图目前只把 PNG / JPEG / WebP / GIF 作为图片发送；HEIC 等其它格式会按普通文件上传（不会当作图片理解），需先在相册里导出为 JPEG。
 - 公开构建的 Android App 不再内置任何地址或令牌（构建脚本忽略本机 `local.defaults.properties`），首次启动必须配对；一次性配对码是 6 位数字（未实现二维码扫描）。设备凭据目前保存在应用私有 SharedPreferences 中，未接入 Android Keystore / HTTPS。
+- **连接另一台电脑需要**：那台电脑同样运行本会话监视器桌面端并生成 6 位一次性配对码；手机与它网络互通（同一 Wi-Fi，或都安装并登录 Tailscale，填它的 `100.x.x.x:47810` 地址）。若要在那台电脑上**看历史/发消息/传附件**，需安装最新版 DSH 桥插件（`bridge/dsh-plugin`）；若要显示 **DeepSeek 余额**，需在那台电脑的 DSH 安装并加载 `@zhuobichen/dsh-balance` 插件（且已配置 `DEEPSEEK_API_KEY` / 账号凭据）。每台电脑的设备权限独立：默认监视，看历史/余额/下载需「可阅读」，发送/上传/模型切换需「可发送」。
 - 桌面端与手机端仍使用轮询 + 全量重建列表（未改成 RecyclerView / 虚拟列表）；桌面端大分组与搜索已分页，历史读取已移到工作线程。
 - 手机历史显示文字与附件卡片（文件/图片的名称、大小、图片尺寸与下载按钮），不直接内嵌大图预览；工具调用、工具结果、推理和系统注入内容不提供查看。每页 60 条、可连续向前翻页；单条长度上限 20000 字。
 - 首次启动要读取最近 48 小时改动过的日志：大日志先只解压尾部若干帧推断当前状态，明显更快；本机多会话全量首轮仍可能需要几秒到几十秒，之后增量读取很快。
