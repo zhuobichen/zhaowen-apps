@@ -71,9 +71,7 @@ public class DshApi {
         public String localRequestId = "";
         public String localState = "";
         public String localError = "";
-        public String localAttachmentName = "";
-        public long localAttachmentBytes;
-        public String localAttachmentKind = "";
+        public final List<SendStore.Attachment> localAttachments = new ArrayList<>();
         public final List<FileRef> files = new ArrayList<>();
         public final List<ImageRef> images = new ArrayList<>();
     }
@@ -592,12 +590,12 @@ public class DshApi {
     }
 
     /**
-     * 上传一个本地文件/图片并发送到当前 DSH 会话。
-     * 请求体 = "DSM1"(4) + 元数据长度(4, 大端) + 元数据 JSON + 原始文件字节；
+     * 上传多个本地文件/图片并合并成同一条消息发送到当前 DSH 会话。
+     * 请求体 = "DSM2"(4) + 元数据长度(4, 大端) + 元数据 JSON + 按顺序拼接的文件字节；
      * 以固定长度流式发送，不把大文件整体读进内存，也不把长文字放进 URL。
      */
-    public static SendResult sendAttachment(String base, String token, String source, String sessionId, String text,
-                                            String filePath, String name, String mediaType, String kind, String clientRequestId) {
+    public static SendResult sendAttachments(String base, String token, String source, String sessionId, String text,
+                                             List<SendStore.Attachment> attachments, String clientRequestId) {
         SendResult result = new SendResult();
         result.requestId = clientRequestId == null ? "" : clientRequestId;
         if (base == null || base.isEmpty()) {
@@ -606,36 +604,63 @@ public class DshApi {
             result.state = "failed";
             return result;
         }
-        File file = new File(filePath == null ? "" : filePath);
-        if (!file.isFile() || file.length() <= 0) {
-            result.error = "附件文件不存在或为空";
+        if (attachments == null || attachments.isEmpty()) {
+            result.error = "没有可发送的附件";
             result.code = "ATTACHMENT_MISSING";
             result.state = "failed";
             return result;
         }
+        List<File> files = new ArrayList<>();
+        for (SendStore.Attachment a : attachments) {
+            File file = new File(a == null || a.path == null ? "" : a.path);
+            if (!file.isFile() || file.length() <= 0) {
+                result.error = "附件文件不存在或为空" + (a != null && a.name != null && !a.name.isEmpty() ? "：" + a.name : "");
+                result.code = "ATTACHMENT_MISSING";
+                result.state = "failed";
+                return result;
+            }
+            files.add(file);
+        }
         HttpURLConnection c = null;
         boolean requestMaybeSent = false;
         try {
+            JSONArray fileArr = new JSONArray();
+            long totalFileBytes = 0;
+            for (int i = 0; i < attachments.size(); i++) {
+                SendStore.Attachment a = attachments.get(i);
+                File file = files.get(i);
+                JSONObject f = new JSONObject();
+                f.put("kind", "image".equals(a.kind) ? "image" : "file");
+                f.put("name", a.name == null ? "" : a.name);
+                f.put("mediaType", a.mime == null ? "" : a.mime);
+                f.put("bytes", file.length());
+                fileArr.put(f);
+                totalFileBytes += file.length();
+            }
+            if (totalFileBytes > 100L * 1024 * 1024) {
+                result.error = "附件总大小超过 100 MB";
+                result.code = "UPLOAD_TOO_LARGE";
+                result.state = "failed";
+                return result;
+            }
             JSONObject meta = new JSONObject();
             meta.put("source", source == null ? "dsh" : source);
             meta.put("sessionId", sessionId == null ? "" : sessionId);
-            meta.put("kind", "image".equals(kind) ? "image" : "file");
-            meta.put("name", name == null ? "" : name);
-            meta.put("mediaType", mediaType == null ? "" : mediaType);
             meta.put("text", text == null ? "" : text);
             meta.put("clientRequestId", clientRequestId == null ? "" : clientRequestId);
+            meta.put("files", fileArr);
             byte[] metaBytes = meta.toString().getBytes(StandardCharsets.UTF_8);
             byte[] prefix = new byte[8 + metaBytes.length];
-            prefix[0] = 'D'; prefix[1] = 'S'; prefix[2] = 'M'; prefix[3] = '1';
+            prefix[0] = 'D'; prefix[1] = 'S'; prefix[2] = 'M'; prefix[3] = '2';
             prefix[4] = (byte) ((metaBytes.length >>> 24) & 0xff);
             prefix[5] = (byte) ((metaBytes.length >>> 16) & 0xff);
             prefix[6] = (byte) ((metaBytes.length >>> 8) & 0xff);
             prefix[7] = (byte) (metaBytes.length & 0xff);
             System.arraycopy(metaBytes, 0, prefix, 8, metaBytes.length);
-            long total = (long) prefix.length + file.length();
-            c = (HttpURLConnection) new URL(base + "/api/mobile/send-attachment").openConnection();
+            long total = (long) prefix.length + totalFileBytes;
+            c = (HttpURLConnection) new URL(base + "/api/mobile/send-attachments").openConnection();
             c.setConnectTimeout(5000);
-            c.setReadTimeout(180000);
+            c.setReadTimeout(300000);
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Authorization", "Bearer " + token);
@@ -644,10 +669,12 @@ public class DshApi {
             try (OutputStream out = c.getOutputStream()) {
                 requestMaybeSent = true;
                 out.write(prefix);
-                try (FileInputStream in = new FileInputStream(file)) {
-                    byte[] buf = new byte[64 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                byte[] buf = new byte[64 * 1024];
+                for (int i = 0; i < files.size(); i++) {
+                    try (FileInputStream in = new FileInputStream(files.get(i))) {
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
                 }
                 out.flush();
             }
@@ -700,6 +727,19 @@ public class DshApi {
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    /** Backward-compatible single-attachment wrapper. */
+    public static SendResult sendAttachment(String base, String token, String source, String sessionId, String text,
+                                            String filePath, String name, String mediaType, String kind, String clientRequestId) {
+        List<SendStore.Attachment> list = new ArrayList<>();
+        SendStore.Attachment a = new SendStore.Attachment();
+        a.path = filePath == null ? "" : filePath;
+        a.name = name == null ? "" : name;
+        a.mime = mediaType == null ? "" : mediaType;
+        a.kind = "image".equals(kind) ? "image" : "file";
+        list.add(a);
+        return sendAttachments(base, token, source, sessionId, text, list, clientRequestId);
     }
 
     /** 下载前向电脑端确认：文件大小、名称，以及是否通过本会话白名单校验。 */

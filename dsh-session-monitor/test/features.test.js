@@ -177,6 +177,82 @@ test('DSH 桥附件上传：原始流进入图片/文件上传服务，再用 re
   }
 })
 
+test('DSH 桥多附件：按 DSM2 帧顺序上传图片和文件，再用多个 receipt 合并成一条 prompt', async () => {
+  const calls = { uploads: [], prompts: [] }
+  const fileUploads = {
+    uploadImageStream: async (request) => {
+      let bytes = 0
+      for await (const chunk of request.data) bytes += chunk.length
+      calls.uploads.push({ type: 'image', name: request.name, mediaType: request.mediaType, bytes })
+      return { receiptId: 'receipt-img-a', image: { attachmentId: `sha256:${'1'.repeat(64)}`, name: request.name, bytes } }
+    },
+    uploadStream: async (request) => {
+      let bytes = 0
+      for await (const chunk of request.data) bytes += chunk.length
+      calls.uploads.push({ type: 'file', name: request.name, bytes })
+      return { receiptId: 'receipt-file-b', file: { attachmentId: `sha256:${'2'.repeat(64)}`, name: request.name, bytes } }
+    },
+  }
+  const ctx = {
+    get: (name) => name === 'fileUploads' ? fileUploads : undefined,
+    sessionController: { prompt: async (request) => { calls.prompts.push(request) } },
+  }
+  const token = 'bridge-token-multi-1234567890'
+  const server = http.createServer((req, res) => { Promise.resolve(createBridgeHandler(ctx, token)(req, res)).catch(() => res.end()) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const meta = {
+      sessionId: 'session-abc123',
+      requestId: 'req-multi-12345678',
+      text: '这两张一起看',
+      files: [
+        { kind: 'image', name: 'a.jpg', mediaType: 'image/jpeg', bytes: 4 },
+        { kind: 'file', name: 'b.txt', mediaType: '', bytes: 5 },
+      ],
+    }
+    const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8')
+    const header = Buffer.alloc(8)
+    header.write('DSM2', 0, 'ascii')
+    header.writeUInt32BE(metaBuf.length, 4)
+    const body = Buffer.concat([header, metaBuf, Buffer.from('AAAA'), Buffer.from('BBBBB')])
+    const res = await fetch(`${base}/send-attachments`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
+      body,
+    })
+    const result = await res.json()
+    assert.equal(res.status, 200)
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.receipts, ['receipt-img-a', 'receipt-file-b'])
+    assert.equal(calls.uploads.length, 2)
+    assert.deepEqual(calls.uploads[0], { type: 'image', name: 'a.jpg', mediaType: 'image/jpeg', bytes: 4 })
+    assert.deepEqual(calls.uploads[1], { type: 'file', name: 'b.txt', bytes: 5 })
+    assert.equal(calls.prompts.length, 1)
+    assert.equal(calls.prompts[0].requestId, 'req-multi-12345678')
+    assert.deepEqual(calls.prompts[0].content, [
+      { type: 'text', text: '这两张一起看' },
+      { type: 'file', receiptId: 'receipt-img-a' },
+      { type: 'file', receiptId: 'receipt-file-b' },
+    ])
+    // 声明的文件字节数与实际不一致时必须拒绝，且不调用 prompt
+    const badMeta = { ...meta, files: [{ kind: 'image', name: 'a.jpg', mediaType: 'image/jpeg', bytes: 9 }] }
+    const badMetaBuf = Buffer.from(JSON.stringify(badMeta), 'utf8')
+    const badHeader = Buffer.alloc(8)
+    badHeader.write('DSM2', 0, 'ascii')
+    badHeader.writeUInt32BE(badMetaBuf.length, 4)
+    const bad = await fetch(`${base}/send-attachments`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
+      body: Buffer.concat([badHeader, badMetaBuf, Buffer.from('AAAA')]),
+    })
+    assert.equal(bad.status, 400)
+    assert.equal(calls.prompts.length, 1)
+  } finally {
+    server.close()
+  }
+})
+
 test('图片附件历史：提取 image block，并只允许下载本会话引用的图片对象', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-image-'))
   try {

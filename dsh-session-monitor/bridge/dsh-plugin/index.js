@@ -23,6 +23,8 @@ export const inject = ['sessionController']
 const MAX_BODY = 32 * 1024
 const MAX_TEXT = 16000
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+const MAX_UPLOAD_META = 128 * 1024
+const MAX_ATTACHMENTS = 20
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 function stateDir() {
@@ -115,6 +117,77 @@ async function* boundedUpload(req, declaredLength, limit) {
     error.code = 'EMPTY_ATTACHMENT'
     throw error
   }
+}
+
+/** Read the multi-attachment framing `DSM2` + meta length + meta JSON, leaving file bytes streaming. */
+function createByteSource(req) {
+  const iterator = req[Symbol.asyncIterator]()
+  let buffer = Buffer.alloc(0)
+  let ended = false
+  const pull = async () => {
+    if (ended) return false
+    const { value, done } = await iterator.next()
+    if (done) {
+      ended = true
+      return false
+    }
+    if (value && value.length) buffer = buffer.length ? Buffer.concat([buffer, value]) : value
+    return true
+  }
+  return {
+    async readExact(n) {
+      while (buffer.length < n) {
+        if (!(await pull())) throw Object.assign(new Error('附件上传不完整'), { code: 'UPLOAD_INCOMPLETE' })
+      }
+      const out = buffer.subarray(0, n)
+      buffer = buffer.subarray(n)
+      return out
+    },
+    async* limited(n) {
+      let remaining = n
+      while (remaining > 0) {
+        if (!buffer.length && !(await pull())) {
+          throw Object.assign(new Error('附件上传中断，字节数不足'), { code: 'UPLOAD_INCOMPLETE' })
+        }
+        const take = Math.min(remaining, buffer.length)
+        const chunk = buffer.subarray(0, take)
+        buffer = buffer.subarray(take)
+        remaining -= take
+        yield chunk
+      }
+    },
+  }
+}
+
+async function readMultiFrame(req) {
+  const source = createByteSource(req)
+  try {
+    const header = await source.readExact(8)
+    if (header.subarray(0, 4).toString('ascii') !== 'DSM2') {
+      throw Object.assign(new Error('多附件上传格式不正确'), { code: 'BAD_UPLOAD_FRAME' })
+    }
+    const metaLen = header.readUInt32BE(4)
+    if (metaLen < 2 || metaLen > MAX_UPLOAD_META) {
+      throw Object.assign(new Error('多附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
+    }
+    const metaBuf = await source.readExact(metaLen)
+    let meta
+    try {
+      meta = JSON.parse(metaBuf.toString('utf8'))
+    } catch {
+      throw Object.assign(new Error('多附件元数据不是合法 JSON'), { code: 'BAD_UPLOAD_META' })
+    }
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      throw Object.assign(new Error('多附件元数据不合法'), { code: 'BAD_UPLOAD_META' })
+    }
+    return { ok: true, meta, metaLen, source }
+  } catch (error) {
+    return { ok: false, code: error && error.code ? error.code : 'UPLOAD_FAILED', error: error && error.message ? error.message : String(error) }
+  }
+}
+
+function drain(req) {
+  try { req.resume() } catch { /* ignore */ }
 }
 
 export function createBridgeHandler(ctx, token) {
@@ -227,6 +300,142 @@ export function createBridgeHandler(ctx, token) {
           kind,
           receiptId: uploaded.receiptId,
           attachment,
+        })
+      } catch (error) {
+        const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+        sendJson(res, timedOut ? 504 : 400, {
+          ok: false,
+          code: timedOut ? 'UNKNOWN_DELIVERY' : (error && error.code ? error.code : 'PROMPT_FAILED'),
+          error: error && error.message ? error.message : String(error),
+        })
+      }
+      return
+    }
+    // 多附件：一次读取多个文件/图片，逐个交给 DSH 上传服务拿 receipt，再合并成一条 prompt。
+    // 请求体为 DSM2 帧：magic(4) + metaLen(4, BE) + meta JSON + 按 files 顺序拼接的原始字节。
+    if (method === 'POST' && reqUrl.pathname === '/send-attachments') {
+      const rawLength = req.headers['content-length']
+      const declaredLength = rawLength === undefined ? null : Number(rawLength)
+      if (declaredLength !== null && (!Number.isFinite(declaredLength) || declaredLength <= 0)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_LENGTH', error: '附件长度不合法' })
+        drain(req)
+        return
+      }
+      if (declaredLength !== null && declaredLength > MAX_UPLOAD_BYTES + MAX_UPLOAD_META + 16) {
+        sendJson(res, 413, { ok: false, code: 'UPLOAD_TOO_LARGE', error: `附件总大小过大（上限 ${MAX_UPLOAD_BYTES / 1024 / 1024} MB）` })
+        drain(req)
+        return
+      }
+      const fileUploads = typeof ctx.get === 'function' ? ctx.get('fileUploads') : ctx.fileUploads
+      if (!fileUploads || typeof fileUploads.uploadStream !== 'function' || typeof fileUploads.uploadImageStream !== 'function') {
+        sendJson(res, 503, { ok: false, code: 'UPLOAD_UNAVAILABLE', error: '当前 DSH 没有附件上传服务，请升级并重启 DSH' })
+        drain(req)
+        return
+      }
+      const framed = await readMultiFrame(req)
+      if (!framed.ok) {
+        sendJson(res, 400, { ok: false, code: framed.code, error: framed.error })
+        drain(req)
+        return
+      }
+      const meta = framed.meta
+      const sessionId = typeof meta.sessionId === 'string' ? meta.sessionId : ''
+      const text = typeof meta.text === 'string' ? meta.text.trim() : ''
+      const providedId = typeof meta.requestId === 'string' ? meta.requestId.trim() : ''
+      const requestId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,120}$/.test(providedId) ? providedId : randomUUID()
+      const rawFiles = Array.isArray(meta.files) ? meta.files : []
+      if (!/^session-[A-Za-z0-9-]{6,}$/.test(sessionId)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '会话 ID 格式不正确' })
+        drain(req)
+        return
+      }
+      if (text.length > MAX_TEXT) {
+        sendJson(res, 400, { ok: false, code: 'TEXT_TOO_LONG', error: `文字说明过长（最多 ${MAX_TEXT} 字）` })
+        drain(req)
+        return
+      }
+      if (rawFiles.length < 1 || rawFiles.length > MAX_ATTACHMENTS) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_COUNT', error: `一次最多发送 ${MAX_ATTACHMENTS} 个附件` })
+        drain(req)
+        return
+      }
+      let totalBytes = 0
+      const files = []
+      for (const raw of rawFiles) {
+        if (!raw || typeof raw !== 'object') {
+          sendJson(res, 400, { ok: false, code: 'INVALID_ATTACHMENT', error: '附件描述不合法' })
+          drain(req)
+          return
+        }
+        const kind = raw.kind === 'image' ? 'image' : 'file'
+        const mediaType = typeof raw.mediaType === 'string' ? raw.mediaType.trim().toLowerCase() : ''
+        const name = cleanUploadName(raw.name, kind === 'image' ? 'photo' : 'file')
+        const bytes = Number(raw.bytes)
+        if (!Number.isInteger(bytes) || bytes <= 0 || bytes > MAX_UPLOAD_BYTES) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_ATTACHMENT', error: '附件大小不合法' })
+          drain(req)
+          return
+        }
+        if (kind === 'image' && !IMAGE_TYPES.has(mediaType)) {
+          sendJson(res, 400, { ok: false, code: 'UNSUPPORTED_IMAGE_TYPE', error: '只支持 PNG / JPEG / WebP / GIF 图片；其他格式请按文件上传' })
+          drain(req)
+          return
+        }
+        totalBytes += bytes
+        files.push({ kind, name, mediaType, bytes })
+      }
+      if (totalBytes > MAX_UPLOAD_BYTES) {
+        sendJson(res, 413, { ok: false, code: 'UPLOAD_TOO_LARGE', error: `附件总大小过大（上限 ${MAX_UPLOAD_BYTES / 1024 / 1024} MB）` })
+        drain(req)
+        return
+      }
+      if (declaredLength !== null && declaredLength !== 8 + framed.metaLen + totalBytes) {
+        sendJson(res, 400, { ok: false, code: 'UPLOAD_LENGTH_MISMATCH', error: '附件总字节数与声明不一致' })
+        drain(req)
+        return
+      }
+      const controller = new AbortController()
+      const onClose = () => { if (!res.writableEnded) controller.abort() }
+      res.on('close', onClose)
+      const receipts = []
+      const attachments = []
+      try {
+        for (const file of files) {
+          const data = framed.source.limited(file.bytes)
+          const uploaded = file.kind === 'image'
+            ? await fileUploads.uploadImageStream({ sessionId, data, mediaType: file.mediaType, signal: controller.signal, name: file.name })
+            : await fileUploads.uploadStream({ sessionId, data, signal: controller.signal, name: file.name })
+          receipts.push(uploaded.receiptId)
+          attachments.push(file.kind === 'image' ? uploaded.image : uploaded.file)
+        }
+      } catch (error) {
+        if (!res.writableEnded) {
+          sendJson(res, 400, {
+            ok: false,
+            code: error && error.code ? error.code : 'UPLOAD_FAILED',
+            error: error && error.message ? error.message : String(error),
+          })
+        }
+        drain(req)
+        return
+      } finally {
+        res.off('close', onClose)
+      }
+      const content = []
+      if (text) content.push({ type: 'text', text })
+      for (const receiptId of receipts) content.push({ type: 'file', receiptId })
+      try {
+        await ctx.sessionController.prompt(
+          { requestId, sessionId, mode: 'queue', content },
+          AbortSignal.timeout(30000),
+        )
+        sendJson(res, 200, {
+          ok: true,
+          accepted: true,
+          sessionId,
+          messageId: requestId,
+          receipts,
+          attachments,
         })
       } catch (error) {
         const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError')

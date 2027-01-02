@@ -106,25 +106,22 @@ public class SendQueueService extends Service {
             String token = prefs.token();
             for (SendStore.Pending p : queue) {
                 DshApi.SendResult result;
-                if (p.attachmentPath != null && !p.attachmentPath.isEmpty()) {
-                    result = DshApi.sendAttachment(base, token, p.source, p.sessionId, p.text,
-                            p.attachmentPath, p.attachmentName, p.attachmentMime, p.attachmentKind, p.requestId);
+                List<SendStore.Attachment> attachments = SendStore.attachmentsOf(p);
+                if (!attachments.isEmpty()) {
+                    result = DshApi.sendAttachments(base, token, p.source, p.sessionId, p.text, attachments, p.requestId);
                 } else {
                     result = DshApi.send(base, token, p.source, p.sessionId, p.text, p.requestId);
                 }
                 if (result.ok) {
                     SendStore.removePending(this, p.requestId);
-                    deleteAttachment(p.attachmentPath);
+                    for (SendStore.Attachment a : attachments) deleteAttachment(a.path);
                     SendStore.Outcome o = new SendStore.Outcome();
                     o.requestId = p.requestId;
                     o.source = p.source;
                     o.sessionId = p.sessionId;
                     o.text = p.text;
-                    o.attachmentPath = p.attachmentPath;
-                    o.attachmentName = p.attachmentName;
-                    o.attachmentMime = p.attachmentMime;
-                    o.attachmentKind = p.attachmentKind;
-                    o.attachmentBytes = p.attachmentBytes;
+                    applyLegacyAttachmentFields(o, attachments);
+                    o.attachmentsJson = SendStore.encodeAttachments(attachments);
                     o.state = result.state == null || result.state.isEmpty() ? "queued" : result.state;
                     o.messageId = result.messageId == null ? "" : result.messageId;
                     o.at = System.currentTimeMillis();
@@ -138,11 +135,8 @@ public class SendQueueService extends Service {
                     o.source = p.source;
                     o.sessionId = p.sessionId;
                     o.text = p.text;
-                    o.attachmentPath = p.attachmentPath;
-                    o.attachmentName = p.attachmentName;
-                    o.attachmentMime = p.attachmentMime;
-                    o.attachmentKind = p.attachmentKind;
-                    o.attachmentBytes = p.attachmentBytes;
+                    applyLegacyAttachmentFields(o, attachments);
+                    o.attachmentsJson = SendStore.encodeAttachments(attachments);
                     o.state = "unknown".equals(result.state) ? "unknown" : "failed";
                     o.error = result.error == null ? "" : result.error;
                     o.at = System.currentTimeMillis();
@@ -177,6 +171,16 @@ public class SendQueueService extends Service {
             java.io.File f = new java.io.File(path);
             if (f.isFile()) f.delete();
         } catch (Exception ignored) { }
+    }
+
+    private void applyLegacyAttachmentFields(SendStore.Outcome o, List<SendStore.Attachment> attachments) {
+        if (attachments == null || attachments.isEmpty()) return;
+        SendStore.Attachment first = attachments.get(0);
+        o.attachmentPath = first.path == null ? "" : first.path;
+        o.attachmentName = first.name == null ? "" : first.name;
+        o.attachmentMime = first.mime == null ? "" : first.mime;
+        o.attachmentKind = first.kind == null ? "file" : first.kind;
+        o.attachmentBytes = first.bytes;
     }
 
     private void stopSafely() {

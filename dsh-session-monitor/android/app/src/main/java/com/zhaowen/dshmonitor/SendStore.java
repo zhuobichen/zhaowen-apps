@@ -30,6 +30,7 @@ public class SendStore {
         public String attachmentMime = "";
         public String attachmentKind = "";
         public long attachmentBytes;
+        public String attachmentsJson = "[]";
     }
 
     public static class Outcome {
@@ -46,6 +47,92 @@ public class SendStore {
         public String attachmentMime = "";
         public String attachmentKind = "";
         public long attachmentBytes;
+        public String attachmentsJson = "[]";
+    }
+
+    /** One attachment staged in the app's private outbox for a queued message. */
+    public static class Attachment {
+        public String path = "";
+        public String name = "";
+        public String mime = "";
+        public String kind = "file";
+        public long bytes;
+
+        public JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("path", path == null ? "" : path);
+            o.put("name", name == null ? "" : name);
+            o.put("mime", mime == null ? "" : mime);
+            o.put("kind", "image".equals(kind) ? "image" : "file");
+            o.put("bytes", bytes);
+            return o;
+        }
+
+        public static Attachment fromJson(JSONObject o) {
+            Attachment a = new Attachment();
+            if (o == null) return a;
+            a.path = o.optString("path", "");
+            a.name = o.optString("name", "");
+            a.mime = o.optString("mime", "");
+            a.kind = "image".equals(o.optString("kind", "file")) ? "image" : "file";
+            a.bytes = o.optLong("bytes", 0);
+            return a;
+        }
+    }
+
+    public static String encodeAttachments(List<Attachment> list) {
+        JSONArray arr = new JSONArray();
+        if (list != null) {
+            for (Attachment a : list) {
+                if (a == null || a.path == null || a.path.isEmpty()) continue;
+                try { arr.put(a.toJson()); } catch (Exception ignored) { }
+            }
+        }
+        return arr.toString();
+    }
+
+    public static List<Attachment> decodeAttachments(String raw) {
+        List<Attachment> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                Attachment a = Attachment.fromJson(o);
+                if (a.path != null && !a.path.isEmpty()) out.add(a);
+            }
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    /** New queue items carry attachmentsJson; older single-attachment items fall back to legacy fields. */
+    public static List<Attachment> attachmentsOf(Pending p) {
+        List<Attachment> out = decodeAttachments(p == null ? null : p.attachmentsJson);
+        if (out.isEmpty() && p != null && p.attachmentPath != null && !p.attachmentPath.isEmpty()) {
+            Attachment a = new Attachment();
+            a.path = p.attachmentPath;
+            a.name = p.attachmentName;
+            a.mime = p.attachmentMime;
+            a.kind = "image".equals(p.attachmentKind) ? "image" : "file";
+            a.bytes = p.attachmentBytes;
+            out.add(a);
+        }
+        return out;
+    }
+
+    public static List<Attachment> attachmentsOf(Outcome o) {
+        List<Attachment> out = decodeAttachments(o == null ? null : o.attachmentsJson);
+        if (out.isEmpty() && o != null && o.attachmentPath != null && !o.attachmentPath.isEmpty()) {
+            Attachment a = new Attachment();
+            a.path = o.attachmentPath;
+            a.name = o.attachmentName;
+            a.mime = o.attachmentMime;
+            a.kind = "image".equals(o.attachmentKind) ? "image" : "file";
+            a.bytes = o.attachmentBytes;
+            out.add(a);
+        }
+        return out;
     }
 
     private static SharedPreferences sp(Context ctx) {
@@ -71,6 +158,7 @@ public class SendStore {
                 p.attachmentMime = o.optString("attachmentMime", "");
                 p.attachmentKind = o.optString("attachmentKind", "");
                 p.attachmentBytes = o.optLong("attachmentBytes", 0);
+                p.attachmentsJson = o.optString("attachmentsJson", "[]");
                 if (!p.requestId.isEmpty()) out.add(p);
             }
         } catch (Exception ignored) { }
@@ -92,6 +180,7 @@ public class SendStore {
                 o.put("attachmentMime", p.attachmentMime);
                 o.put("attachmentKind", p.attachmentKind);
                 o.put("attachmentBytes", p.attachmentBytes);
+                o.put("attachmentsJson", p.attachmentsJson == null ? "[]" : p.attachmentsJson);
                 arr.put(o);
             } catch (Exception ignored) { }
         }
@@ -135,6 +224,7 @@ public class SendStore {
                 x.attachmentMime = o.optString("attachmentMime", "");
                 x.attachmentKind = o.optString("attachmentKind", "");
                 x.attachmentBytes = o.optLong("attachmentBytes", 0);
+                x.attachmentsJson = o.optString("attachmentsJson", "[]");
                 if (!x.requestId.isEmpty()) out.add(x);
             }
         } catch (Exception ignored) { }
@@ -164,6 +254,7 @@ public class SendStore {
                 j.put("attachmentMime", o.attachmentMime);
                 j.put("attachmentKind", o.attachmentKind);
                 j.put("attachmentBytes", o.attachmentBytes);
+                j.put("attachmentsJson", o.attachmentsJson == null ? "[]" : o.attachmentsJson);
                 arr.put(j);
             } catch (Exception ignored) { }
         }
@@ -191,6 +282,7 @@ public class SendStore {
                 j.put("attachmentMime", o.attachmentMime);
                 j.put("attachmentKind", o.attachmentKind);
                 j.put("attachmentBytes", o.attachmentBytes);
+                j.put("attachmentsJson", o.attachmentsJson == null ? "[]" : o.attachmentsJson);
                 arr.put(j);
             } catch (Exception ignored) { }
         }

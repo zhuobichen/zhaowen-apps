@@ -103,7 +103,8 @@ public class SessionDetailActivity extends AppCompatActivity {
     private static final int REQ_PICK_FILE = 2202;
     private static final long MAX_ATTACHMENT_BYTES = 100L * 1024 * 1024;
     private static final long IMAGE_MAX_BYTES = 50L * 1024 * 1024;
-    private PendingAttachment pendingAttachment = null;
+    private static final int MAX_ATTACHMENTS = 10;
+    private final List<SendStore.Attachment> pendingAttachments = new ArrayList<>();
     private long activeDownloadId = -1;
     private long downloadTotalBytes = 0;
     private long downloadLastBytes = 0;
@@ -120,19 +121,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         String state = "sending";
         String error = "";
         String messageId = "";
-        String attachmentPath = "";
-        String attachmentName = "";
-        String attachmentMime = "";
-        String attachmentKind = "";
-        long attachmentBytes;
-    }
-
-    private static class PendingAttachment {
-        String path = "";
-        String name = "";
-        String mime = "";
-        String kind = "file";
-        long bytes;
+        final List<SendStore.Attachment> attachments = new ArrayList<>();
     }
 
     private final Runnable downloadTick = new Runnable() {
@@ -194,7 +183,9 @@ public class SessionDetailActivity extends AppCompatActivity {
         btnSend.setOnClickListener(v -> sendMessage());
         btnModel.setOnClickListener(v -> loadModels(true));
         btnAttach.setOnClickListener(v -> showAttachPicker());
-        btnRemoveAttachment.setOnClickListener(v -> clearPendingAttachment());
+        btnRemoveAttachment.setOnClickListener(v -> clearPendingAttachments());
+        attachmentChip.setOnClickListener(v -> showAttachmentListDialog());
+        attachmentBar.setOnClickListener(v -> showAttachmentListDialog());
         downloadCancel.setOnClickListener(v -> cancelActiveDownload());
         btnAttach.setVisibility("dsh".equals(source) ? View.VISIBLE : View.GONE);
         if (!"dsh".equals(source)) btnModel.setVisibility(View.GONE);
@@ -237,10 +228,8 @@ public class SessionDetailActivity extends AppCompatActivity {
         handler.removeCallbacks(poll);
         handler.removeCallbacks(tick);
         handler.removeCallbacks(downloadTick);
-        if (pendingAttachment != null) {
-            deleteOutboxFile(pendingAttachment.path);
-            pendingAttachment = null;
-        }
+        for (SendStore.Attachment a : pendingAttachments) deleteOutboxFile(a.path);
+        pendingAttachments.clear();
         super.onDestroy();
     }
 
@@ -350,7 +339,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         for (int i = localEchoes.size() - 1; i >= 0; i--) {
             String rid = localEchoes.get(i).requestId;
             if (rpcIds.contains(rid) || msgIds.contains(rid)) {
-                deleteOutboxFile(localEchoes.get(i).attachmentPath);
+                for (SendStore.Attachment a : localEchoes.get(i).attachments) deleteOutboxFile(a.path);
                 localEchoes.remove(i);
                 SendStore.removeOutcome(this, rid);
             }
@@ -371,15 +360,12 @@ public class SessionDetailActivity extends AppCompatActivity {
                 e.text = p.text;
                 e.at = p.at;
                 e.state = "sending";
-                e.attachmentPath = p.attachmentPath;
-                e.attachmentName = p.attachmentName;
-                e.attachmentMime = p.attachmentMime;
-                e.attachmentKind = p.attachmentKind;
-                e.attachmentBytes = p.attachmentBytes;
+                e.attachments.addAll(SendStore.attachmentsOf(p));
                 localEchoes.add(e);
                 byId.put(e.requestId, e);
             } else if ("sending".equals(e.state) || e.state.isEmpty()) {
                 e.state = "sending";
+                if (e.attachments.isEmpty()) e.attachments.addAll(SendStore.attachmentsOf(p));
             }
         }
         for (SendStore.Outcome o : SendStore.outcomes(this)) {
@@ -390,13 +376,11 @@ public class SessionDetailActivity extends AppCompatActivity {
                 e.requestId = o.requestId;
                 e.text = o.text;
                 e.at = o.at;
-                e.attachmentPath = o.attachmentPath;
-                e.attachmentName = o.attachmentName;
-                e.attachmentMime = o.attachmentMime;
-                e.attachmentKind = o.attachmentKind;
-                e.attachmentBytes = o.attachmentBytes;
+                e.attachments.addAll(SendStore.attachmentsOf(o));
                 localEchoes.add(e);
                 byId.put(e.requestId, e);
+            } else if (e.attachments.isEmpty()) {
+                e.attachments.addAll(SendStore.attachmentsOf(o));
             }
             e.state = o.state == null || o.state.isEmpty() ? "failed" : o.state;
             e.error = o.error == null ? "" : o.error;
@@ -438,9 +422,7 @@ public class SessionDetailActivity extends AppCompatActivity {
             m.localRequestId = e.requestId;
             m.localState = e.state;
             m.localError = e.error;
-            m.localAttachmentName = e.attachmentName;
-            m.localAttachmentBytes = e.attachmentBytes;
-            m.localAttachmentKind = e.attachmentKind;
+            m.localAttachments.addAll(e.attachments);
             out.add(m);
         }
         return out;
@@ -730,21 +712,24 @@ public class SessionDetailActivity extends AppCompatActivity {
             wrap.addView(body);
         }
 
-        if (m.pending && !TextUtils.isEmpty(m.localAttachmentName)) {
-            TextView localFile = new TextView(this);
-            String kind = "image".equals(m.localAttachmentKind) ? "🖼 " : "📎 ";
-            localFile.setText(kind + m.localAttachmentName
-                    + (m.localAttachmentBytes > 0 ? " · " + formatFileSize(m.localAttachmentBytes) : "")
-                    + " · " + ("sending".equals(m.localState) ? "发送中…" : "待发送"));
-            localFile.setTextSize(13);
-            localFile.setTextColor(getColor(R.color.teal));
-            localFile.setPadding(dp(10), dp(6), dp(10), dp(6));
-            localFile.setBackgroundResource(R.drawable.bg_bubble_assistant);
-            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            flp.topMargin = dp(4);
-            localFile.setLayoutParams(flp);
-            localFile.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * 0.9f));
-            wrap.addView(localFile);
+        if (m.pending) {
+            for (SendStore.Attachment a : m.localAttachments) {
+                if (a == null) continue;
+                TextView localFile = new TextView(this);
+                String kind = "image".equals(a.kind) ? "🖼 " : "📎 ";
+                localFile.setText(kind + (a.name == null ? "附件" : a.name)
+                        + (a.bytes > 0 ? " · " + formatFileSize(a.bytes) : "")
+                        + " · " + ("sending".equals(m.localState) ? "发送中…" : "待发送"));
+                localFile.setTextSize(13);
+                localFile.setTextColor(getColor(R.color.teal));
+                localFile.setPadding(dp(10), dp(6), dp(10), dp(6));
+                localFile.setBackgroundResource(R.drawable.bg_bubble_assistant);
+                LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                flp.topMargin = dp(4);
+                localFile.setLayoutParams(flp);
+                localFile.setMaxWidth(Math.round(getResources().getDisplayMetrics().widthPixels * 0.9f));
+                wrap.addView(localFile);
+            }
         }
 
         for (DshApi.ImageRef img : m.images) {
@@ -840,17 +825,6 @@ public class SessionDetailActivity extends AppCompatActivity {
                 .show();
     }
 
-    private PendingAttachment attachmentFromEcho(LocalEcho e) {
-        if (e == null || TextUtils.isEmpty(e.attachmentPath)) return null;
-        PendingAttachment p = new PendingAttachment();
-        p.path = e.attachmentPath;
-        p.name = e.attachmentName;
-        p.mime = e.attachmentMime;
-        p.kind = e.attachmentKind;
-        p.bytes = e.attachmentBytes;
-        return p;
-    }
-
     private void retryEcho(String requestId) {
         LocalEcho old = null;
         for (int i = localEchoes.size() - 1; i >= 0; i--) {
@@ -868,45 +842,49 @@ public class SessionDetailActivity extends AppCompatActivity {
             return;
         }
         if (!sending.compareAndSet(false, true)) return;
-        PendingAttachment att = attachmentFromEcho(old);
-        if (att != null && !new File(att.path).isFile()) {
-            sending.set(false);
-            Toast.makeText(this, "原附件已不存在，无法重试；请重新选择附件", Toast.LENGTH_LONG).show();
-            return;
+        List<SendStore.Attachment> atts = new ArrayList<>(old.attachments);
+        for (SendStore.Attachment a : atts) {
+            if (!new File(a.path).isFile()) {
+                sending.set(false);
+                Toast.makeText(this, "原附件已不存在，无法重试；请重新选择附件", Toast.LENGTH_LONG).show();
+                return;
+            }
         }
-        startSend(old.text, att);
+        startSend(old.text, atts);
     }
 
     private void sendMessage() {
         final String text = input.getText().toString().trim();
-        final PendingAttachment att = pendingAttachment;
-        if (TextUtils.isEmpty(text) && att == null) return;
+        final List<SendStore.Attachment> atts = new ArrayList<>(pendingAttachments);
+        if (TextUtils.isEmpty(text) && atts.isEmpty()) return;
         if (!isFresh()) {
             showBanner(true, staleText());
             Toast.makeText(this, "数据已过期，已暂停发送；请等同步恢复或重新配对", Toast.LENGTH_LONG).show();
             return;
         }
         if (!sending.compareAndSet(false, true)) return;
-        if (att != null && !new File(att.path).isFile()) {
-            sending.set(false);
-            Toast.makeText(this, "附件文件已不存在，请重新选择", Toast.LENGTH_LONG).show();
-            clearPendingAttachment();
-            return;
+        for (SendStore.Attachment a : atts) {
+            if (!new File(a.path).isFile()) {
+                sending.set(false);
+                Toast.makeText(this, "有附件文件已不存在，请重新选择", Toast.LENGTH_LONG).show();
+                clearPendingAttachments();
+                return;
+            }
         }
         // 只清空本次提交的文字；之后用户新输入的草稿不会被失败结果覆盖
-        startSend(text, att);
+        startSend(text, atts);
         input.setText("");
-        if (att != null) {
-            pendingAttachment = null;
-            updateAttachmentUi();
-        }
+        pendingAttachments.clear();
+        updateAttachmentUi();
     }
 
-    private void startSend(final String text, final PendingAttachment att) {
-        if (att != null && !new File(att.path).isFile()) {
-            sending.set(false);
-            Toast.makeText(this, "附件文件已不存在，请重新选择", Toast.LENGTH_LONG).show();
-            return;
+    private void startSend(final String text, final List<SendStore.Attachment> atts) {
+        for (SendStore.Attachment a : atts) {
+            if (!new File(a.path).isFile()) {
+                sending.set(false);
+                Toast.makeText(this, "有附件文件已不存在，请重新选择", Toast.LENGTH_LONG).show();
+                return;
+            }
         }
         updateSendEnabled();
         btnSend.setText("发送中…");
@@ -916,13 +894,7 @@ public class SessionDetailActivity extends AppCompatActivity {
         echo.text = text;
         echo.at = System.currentTimeMillis();
         echo.state = "sending";
-        if (att != null) {
-            echo.attachmentPath = att.path;
-            echo.attachmentName = att.name;
-            echo.attachmentMime = att.mime;
-            echo.attachmentKind = att.kind;
-            echo.attachmentBytes = att.bytes;
-        }
+        echo.attachments.addAll(atts);
         localEchoes.add(echo);
         final SendStore.Pending pending = new SendStore.Pending();
         pending.requestId = requestId;
@@ -930,12 +902,14 @@ public class SessionDetailActivity extends AppCompatActivity {
         pending.sessionId = sessionId;
         pending.text = text;
         pending.at = echo.at;
-        if (att != null) {
-            pending.attachmentPath = att.path;
-            pending.attachmentName = att.name;
-            pending.attachmentMime = att.mime;
-            pending.attachmentKind = att.kind;
-            pending.attachmentBytes = att.bytes;
+        pending.attachmentsJson = SendStore.encodeAttachments(atts);
+        if (!atts.isEmpty()) {
+            SendStore.Attachment first = atts.get(0);
+            pending.attachmentPath = first.path == null ? "" : first.path;
+            pending.attachmentName = first.name == null ? "" : first.name;
+            pending.attachmentMime = first.mime == null ? "" : first.mime;
+            pending.attachmentKind = first.kind == null ? "file" : first.kind;
+            pending.attachmentBytes = first.bytes;
         }
         SendStore.enqueue(getApplicationContext(), pending);
         SendQueueService.start(getApplicationContext());
@@ -943,9 +917,9 @@ public class SessionDetailActivity extends AppCompatActivity {
         lastSignature = "";
         updateSendEnabled();
         renderHistory(mergedMessages(), hasOlder(), false, false);
-        Toast.makeText(this, att == null
+        Toast.makeText(this, atts.isEmpty()
                 ? "已加入发送队列，退出本页也会继续发送"
-                : "已加入发送队列，附件会随消息一起上传", Toast.LENGTH_SHORT).show();
+                : "已加入发送队列，共 " + atts.size() + " 个附件，退出本页也会继续上传", Toast.LENGTH_SHORT).show();
     }
 
     /* ---------------- 手机选文件 / 相册上传 ---------------- */
@@ -955,7 +929,7 @@ public class SessionDetailActivity extends AppCompatActivity {
             Toast.makeText(this, "目前只支持给 DSH 会话上传附件", Toast.LENGTH_SHORT).show();
             return;
         }
-        String[] items = {"从相册选择图片", "选择文件"};
+        String[] items = {"从相册选择图片（可多选）", "选择文件（可多选）"};
         new MaterialAlertDialogBuilder(this)
                 .setTitle("添加附件")
                 .setItems(items, (dialog, which) -> {
@@ -971,6 +945,7 @@ public class SessionDetailActivity extends AppCompatActivity {
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.setType("image/*");
             intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(Intent.createChooser(intent, "选择图片"), REQ_PICK_IMAGE);
         } catch (Exception e) {
             Toast.makeText(this, "无法打开相册：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show();
@@ -982,6 +957,7 @@ public class SessionDetailActivity extends AppCompatActivity {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.setType("*/*");
             intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(Intent.createChooser(intent, "选择文件"), REQ_PICK_FILE);
         } catch (Exception e) {
             Toast.makeText(this, "无法打开文件选择器：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show();
@@ -992,12 +968,20 @@ public class SessionDetailActivity extends AppCompatActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_PICK_IMAGE && requestCode != REQ_PICK_FILE) return;
         if (resultCode != RESULT_OK || data == null) return;
-        Uri uri = data.getData();
-        if (uri == null) {
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        }
+        if (uris.isEmpty() && data.getData() != null) uris.add(data.getData());
+        if (uris.isEmpty()) {
             Toast.makeText(this, "没有选中文件", Toast.LENGTH_SHORT).show();
             return;
         }
-        importPickedUri(uri);
+        importPickedUris(uris);
     }
 
     private String sanitizeAttachmentName(String raw, String fallback) {
@@ -1024,101 +1008,164 @@ public class SessionDetailActivity extends AppCompatActivity {
         return "";
     }
 
-    private void importPickedUri(final Uri uri) {
+    private void importPickedUris(final List<Uri> uris) {
         new Thread(() -> {
-            String displayName = "";
-            long declared = -1;
-            try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
-                if (c != null && c.moveToFirst()) {
-                    int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                    int si = c.getColumnIndex(OpenableColumns.SIZE);
-                    if (ni >= 0) displayName = c.getString(ni) == null ? "" : c.getString(ni);
-                    if (si >= 0 && !c.isNull(si)) declared = c.getLong(si);
-                }
-            } catch (Exception ignored) { }
-            String mime = "";
+            final List<SendStore.Attachment> picked = new ArrayList<>();
+            final List<String> errors = new ArrayList<>();
+            File dir = new File(getFilesDir(), "outbox");
             try {
-                mime = getContentResolver().getType(uri);
-            } catch (Exception ignored) { }
-            if (mime == null) mime = "";
-            mime = mime.toLowerCase(Locale.ROOT);
-            if (mime.isEmpty()) {
-                String guessed = guessMimeFromName(displayName);
-                if (!guessed.isEmpty()) mime = guessed;
-            }
-            String kind = ("image/png".equals(mime) || "image/jpeg".equals(mime) || "image/webp".equals(mime) || "image/gif".equals(mime)) ? "image" : "file";
-            String safeName = sanitizeAttachmentName(displayName, kind.equals("image") ? "photo" : "file");
-            long limit = kind.equals("image") ? IMAGE_MAX_BYTES : MAX_ATTACHMENT_BYTES;
-            if (declared > limit) {
-                final String msg = "附件过大：" + formatFileSize(declared) + "，" + (kind.equals("image") ? "图片上限 50 MB" : "文件上限 100 MB");
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-                });
-                return;
-            }
-            File out = null;
-            long copied = 0;
-            try {
-                File dir = new File(getFilesDir(), "outbox");
                 if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建附件缓存目录");
-                out = new File(dir, UUID.randomUUID() + "_" + safeName);
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     FileOutputStream fos = new FileOutputStream(out)) {
-                    if (in == null) throw new Exception("无法读取所选文件");
-                    byte[] buf = new byte[64 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        copied += n;
-                        if (copied > limit) throw new Exception("附件过大，超过上限");
-                        fos.write(buf, 0, n);
-                    }
-                }
-                if (copied <= 0) throw new Exception("所选文件为空");
-                final PendingAttachment picked = new PendingAttachment();
-                picked.path = out.getAbsolutePath();
-                picked.name = safeName;
-                picked.mime = mime;
-                picked.kind = kind;
-                picked.bytes = copied;
-                final String kindLabel = kind.equals("image") ? "图片" : "文件";
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        deleteOutboxFile(picked.path);
-                        return;
-                    }
-                    if (pendingAttachment != null) deleteOutboxFile(pendingAttachment.path);
-                    pendingAttachment = picked;
-                    updateAttachmentUi();
-                    Toast.makeText(this, "已添加" + kindLabel + "：" + safeName + " · " + formatFileSize(picked.bytes), Toast.LENGTH_SHORT).show();
-                });
             } catch (Exception e) {
-                if (out != null) {
-                    try { out.delete(); } catch (Exception ignored) { }
-                }
                 final String msg = e.getMessage() == null || e.getMessage().isEmpty() ? e.getClass().getSimpleName() : e.getMessage();
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) Toast.makeText(this, "添加附件失败：" + msg, Toast.LENGTH_LONG).show();
                 });
+                return;
             }
-        }, "dsh-pick-attachment").start();
+            for (Uri uri : uris) {
+                if (picked.size() >= MAX_ATTACHMENTS) {
+                    errors.add("一次最多添加 " + MAX_ATTACHMENTS + " 个附件");
+                    break;
+                }
+                String displayName = "";
+                long declared = -1;
+                try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+                    if (c != null && c.moveToFirst()) {
+                        int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        int si = c.getColumnIndex(OpenableColumns.SIZE);
+                        if (ni >= 0) displayName = c.getString(ni) == null ? "" : c.getString(ni);
+                        if (si >= 0 && !c.isNull(si)) declared = c.getLong(si);
+                    }
+                } catch (Exception ignored) { }
+                String mime = "";
+                try {
+                    mime = getContentResolver().getType(uri);
+                } catch (Exception ignored) { }
+                if (mime == null) mime = "";
+                mime = mime.toLowerCase(Locale.ROOT);
+                if (mime.isEmpty()) {
+                    String guessed = guessMimeFromName(displayName);
+                    if (!guessed.isEmpty()) mime = guessed;
+                }
+                String kind = ("image/png".equals(mime) || "image/jpeg".equals(mime) || "image/webp".equals(mime) || "image/gif".equals(mime)) ? "image" : "file";
+                String safeName = sanitizeAttachmentName(displayName, kind.equals("image") ? "photo" : "file");
+                long limit = kind.equals("image") ? IMAGE_MAX_BYTES : MAX_ATTACHMENT_BYTES;
+                if (declared > limit) {
+                    errors.add(safeName + " 过大（" + formatFileSize(declared) + "，" + (kind.equals("image") ? "图片上限 50 MB" : "文件上限 100 MB") + "）");
+                    continue;
+                }
+                File out = null;
+                long copied = 0;
+                try {
+                    out = new File(dir, UUID.randomUUID() + "_" + safeName);
+                    try (InputStream in = getContentResolver().openInputStream(uri);
+                         FileOutputStream fos = new FileOutputStream(out)) {
+                        if (in == null) throw new Exception("无法读取所选文件");
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            copied += n;
+                            if (copied > limit) throw new Exception("附件过大，超过上限");
+                            fos.write(buf, 0, n);
+                        }
+                    }
+                    if (copied <= 0) throw new Exception("所选文件为空");
+                    SendStore.Attachment a = new SendStore.Attachment();
+                    a.path = out.getAbsolutePath();
+                    a.name = safeName;
+                    a.mime = mime;
+                    a.kind = kind;
+                    a.bytes = copied;
+                    picked.add(a);
+                } catch (Exception e) {
+                    if (out != null) {
+                        try { out.delete(); } catch (Exception ignored) { }
+                    }
+                    final String msg = e.getMessage() == null || e.getMessage().isEmpty() ? e.getClass().getSimpleName() : e.getMessage();
+                    errors.add(safeName + "：" + msg);
+                }
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    for (SendStore.Attachment a : picked) deleteOutboxFile(a.path);
+                    return;
+                }
+                int added = 0;
+                int skipped = 0;
+                for (SendStore.Attachment a : picked) {
+                    if (pendingAttachments.size() >= MAX_ATTACHMENTS || totalAttachmentBytes() + a.bytes > MAX_ATTACHMENT_BYTES) {
+                        deleteOutboxFile(a.path);
+                        skipped++;
+                        continue;
+                    }
+                    pendingAttachments.add(a);
+                    added++;
+                }
+                updateAttachmentUi();
+                StringBuilder msg = new StringBuilder();
+                if (added > 0) msg.append("已添加 ").append(added).append(" 个附件");
+                if (skipped > 0) {
+                    if (msg.length() > 0) msg.append("；");
+                    msg.append("跳过 ").append(skipped).append(" 个（达到 ").append(MAX_ATTACHMENTS).append(" 个或 100 MB 上限）");
+                }
+                if (!errors.isEmpty()) {
+                    if (msg.length() > 0) msg.append("；");
+                    msg.append(errors.get(0));
+                    if (errors.size() > 1) msg.append(" 等 ").append(errors.size()).append(" 个问题");
+                }
+                if (msg.length() > 0) Toast.makeText(this, msg.toString(), Toast.LENGTH_LONG).show();
+            });
+        }, "dsh-pick-attachments").start();
+    }
+
+    private long totalAttachmentBytes() {
+        long sum = 0;
+        for (SendStore.Attachment a : pendingAttachments) sum += a.bytes;
+        return sum;
     }
 
     private void updateAttachmentUi() {
         if (attachmentBar == null || attachmentChip == null) return;
-        if (pendingAttachment == null) {
+        if (pendingAttachments.isEmpty()) {
             attachmentBar.setVisibility(View.GONE);
             return;
         }
-        String kind = "image".equals(pendingAttachment.kind) ? "🖼 " : "📎 ";
-        attachmentChip.setText(kind + pendingAttachment.name + " · " + formatFileSize(pendingAttachment.bytes) + " · 将随消息上传");
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < pendingAttachments.size(); i++) {
+            if (i >= 3) {
+                names.append(" 等 ").append(pendingAttachments.size()).append(" 个");
+                break;
+            }
+            if (i > 0) names.append("、");
+            names.append(pendingAttachments.get(i).name);
+        }
+        attachmentChip.setText("📎 " + pendingAttachments.size() + " 个附件 · " + formatFileSize(totalAttachmentBytes()) + "：" + names + "（点此查看/移除）");
         attachmentBar.setVisibility(View.VISIBLE);
     }
 
-    private void clearPendingAttachment() {
-        if (pendingAttachment != null) {
-            deleteOutboxFile(pendingAttachment.path);
-            pendingAttachment = null;
+    private void showAttachmentListDialog() {
+        if (pendingAttachments.isEmpty()) return;
+        String[] labels = new String[pendingAttachments.size()];
+        for (int i = 0; i < pendingAttachments.size(); i++) {
+            SendStore.Attachment a = pendingAttachments.get(i);
+            labels[i] = ("image".equals(a.kind) ? "🖼 " : "📎 ") + a.name + " · " + formatFileSize(a.bytes);
         }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("已选附件（点击移除）")
+                .setItems(labels, (dialog, which) -> {
+                    if (which < 0 || which >= pendingAttachments.size()) return;
+                    SendStore.Attachment a = pendingAttachments.remove(which);
+                    deleteOutboxFile(a.path);
+                    updateAttachmentUi();
+                })
+                .setNeutralButton("清空全部", (dialog, which) -> clearPendingAttachments())
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void clearPendingAttachments() {
+        for (SendStore.Attachment a : pendingAttachments) deleteOutboxFile(a.path);
+        pendingAttachments.clear();
         updateAttachmentUi();
     }
 

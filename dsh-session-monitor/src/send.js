@@ -264,6 +264,93 @@ export async function sendDshAttachmentViaBridge({
 }
 
 /**
+ * Stream a ready-made DSM2 multi-attachment frame to the DSH bridge. The
+ * caller builds the frame (metadata + raw file bytes) so no temp files or
+ * in-memory copies are needed, even for several images in one message.
+ */
+export async function sendDshAttachmentsViaBridge({
+  appDataDir,
+  dshHome,
+  env = process.env,
+  bridgeFile,
+  contentLength,
+  openStream,
+} = {}) {
+  const files = []
+  if (bridgeFile) {
+    files.push(bridgeFile)
+  } else {
+    if (env.DSH_MONITOR_BRIDGE_FILE) files.push(env.DSH_MONITOR_BRIDGE_FILE)
+    if (appDataDir) files.push(path.join(appDataDir, 'dsh-bridge.json'))
+    if (dshHome) files.push(path.join(dshHome, 'monitor-bridge.json'))
+  }
+  let lastUnreachable = null
+  for (const file of files) {
+    const info = readJson(file)
+    if (!info || !Number.isInteger(info.port) || !info.token) continue
+    let stream
+    let controller = null
+    try {
+      stream = openStream()
+      const web = typeof stream?.pipe === 'function' ? Readable.toWeb(stream) : stream
+      controller = new AbortController()
+      const timeoutSignal = AbortSignal.timeout(300000)
+      const res = await fetch(`http://127.0.0.1:${info.port}/send-attachments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${info.token}`,
+          'content-type': 'application/octet-stream',
+          'content-length': String(contentLength),
+        },
+        body: web,
+        duplex: 'half',
+        signal: AbortSignal.any([controller.signal, timeoutSignal]),
+      })
+      let data = null
+      try { data = await res.json() } catch { /* non-json */ }
+      if (!res.ok || !data || data.ok !== true) {
+        return {
+          ok: false,
+          code: data?.code || `BRIDGE_HTTP_${res.status}`,
+          error: data?.error || `DSH 桥返回 HTTP ${res.status}`,
+        }
+      }
+      return {
+        ok: true,
+        accepted: true,
+        via: 'dsh-bridge',
+        messageId: data.messageId || null,
+        receipts: Array.isArray(data.receipts) ? data.receipts : [],
+        attachments: Array.isArray(data.attachments) ? data.attachments : [],
+      }
+    } catch (error) {
+      try { stream?.destroy?.() } catch { /* ignore */ }
+      const code = error && (error.name === 'TimeoutError' || error.name === 'AbortError') ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE'
+      lastUnreachable = { ok: false, code, error: `DSH 桥不可用：${error && error.message ? error.message : String(error)}` }
+      if (code === 'BRIDGE_TIMEOUT') return lastUnreachable
+    } finally {
+      try { controller?.abort() } catch { /* ignore */ }
+      if (stream) {
+        await new Promise((resolve) => {
+          if (stream.closed) return resolve()
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            resolve()
+          }
+          stream.once?.('close', finish)
+          try { stream.destroy?.() } catch { finish() }
+          const timer = setTimeout(finish, 1000)
+          if (typeof timer.unref === 'function') timer.unref()
+        })
+      }
+    }
+  }
+  return lastUnreachable || { ok: false, code: 'BRIDGE_UNAVAILABLE', error: '未发现 DSH 本地桥插件' }
+}
+
+/**
  * Start a helper process and wait briefly: an immediate non-zero exit is a
  * delivery failure; staying alive means the session accepted the turn/prompt.
  */
