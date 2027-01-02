@@ -6,7 +6,7 @@
 ## 做什么
 
 - **DSH / Codex 分区**：电脑端窗口和手机端顶部都有「DSH」「Codex」两个分区（带会话数），分开显示各自的运行中与全部会话。
-- **电脑端看对话与发消息**：电脑窗口里点任一会话进入详情：Markdown 渲染的历史、每 2 秒刷新的进展条、加载更早消息、底部输入框发送（桥插件 / headless 兜底）；不再只是两块列表。
+- **电脑端看对话与发消息**：电脑窗口里点任一会话进入详情：Markdown 渲染的历史、每秒刷新的进展条、加载更早消息、底部输入框发送（DSH 本地桥）；不再只是两块列表。
 - **运行中**：汇总 DSH 与 Codex 当前正在运行的会话，显示来源（DSH / Codex）、标题、工作区、已运行时长、最后活动时间；长时间没有新事件会标注「暂无更新」（不会误报完成）。
 - **其他会话**：列出 DSH WebUI 侧栏可见的**所有未归档会话**（`workspace.json` 的工作区与顺序、`archivedSessionIds` 归档过滤、投影缓存标题），以及 Codex 的 rollout 会话；非运行中的会话显示「最近完成 / 空闲」与最后活动时间（有异常时把出错/中断原因排在前面），按工作区稳定编号分组（同名工作区不会混在一起）。
 - **子代理归属**：DSH 子代理会话（`parentSession`）不作为单独会话列出，挂到父会话下显示「含 N 个子代理（M 个运行中）」；子代理结束不单独通知。Codex 同样排除子代理上报。
@@ -20,7 +20,7 @@
 - **同步状态**：顶栏显示同步状态而非全局运行数：`正在读取…`、`已同步 · HH:MM`、或超过 15 秒无新扫描时的 `数据停留在 HH:MM`（保留旧列表、暂停发送、提供重新连接）；会话 5 分钟没有新事件显示「暂无更新」。
 - **搜索与筛选**：桌面与手机都支持按标题或工作区搜索、切换「只看异常」；每个工作区首批显示 50 条并提供「显示更多」，搜索覆盖全部数据（第 201 条也能搜到）。「只看异常」包括出错、中断、中止，以及运行中超过 5 分钟没有新活动的会话。多个工作区可全部折叠或展开。筛选时临时调整分组，清除筛选后恢复各来源原有的折叠状态。
 - **最近完成**：最近 12 小时内结束的 DSH / Codex 会话显示完成原因（完成 / 已中止 / 被中断 / 出错）、用时、距离现在多久。
-- **发送通道**：桌面与手机都通过同一套受权限保护的回执接口发送（DSH 发送桥 / headless 兜底 / Codex resume）。
+- **发送通道**：桌面与手机都通过同一套受权限保护的回执接口发送（DSH 必须走本地发送桥 / Codex resume）。
 - **与 WebUI 对齐**：会话标题优先取 WebUI 的投影缓存（`storages/session_projcache/sessions/<id>.json`），工作区名称取 `storages/workspace.json` 中的工作区 `title`（不是 cwd 目录名）；归档会话不进入列表。
 - **通知点开进会话**：手机通知各自带独立 PendingIntent，直接打开对应来源与会话的详情；桌面通知点开也进入该会话详情。手机断线重连后通过结束事件游标补齐漏掉的完成事件（首次配对只建基线，一次补到 3 条以上合并成一条摘要通知）。
 - **读写范围与权限**：电脑窗口用本机管理凭据（`config.json` 的 `apiToken`，不进仓库），可看全部、管理设备、签发配对码。手机首次配对只获得「监视（只看状态）」权限；看历史需「可阅读」，发消息需「可发送」，由电脑端逐台授予或撤销。未配对/已撤销返回 401，已登录但权限不足返回 403。
@@ -78,7 +78,7 @@ dsh plugin --profile web add "<dsh-session-monitor目录>\bridge\dsh-plugin"
 
 然后重启 DSH。插件只监听 `127.0.0.1` 的随机端口，把端口和访问令牌写入 `$DSH_HOME\monitor-bridge.json`，并在收到带 Bearer 令牌的 `/send` 时调用 `sessionController.prompt(mode: 'queue')`——消息会进入目标会话的收件箱（运行中会话在下一个输入边界读取，空闲会话会被唤醒续跑），不会另开新会话。
 
-未安装桥插件时，监视器会退回 `dsh --profile headless --session-id <id> --approval-policy never -` 续接**同一个持久会话**。这条兜底要求目标会话当前没有被 DSH Web 持有写锁；若会话正在 Web 里运行，可能被拒绝，并明确返回错误。能装桥插件就装。
+**不再使用 headless 兜底**：外部 headless 进程会因 Web 会话写锁失败，早期版本却在 1.8 秒后误报 `accepted`。现在桥未安装/未运行时发送会明确失败（`BRIDGE_UNAVAILABLE` / `BRIDGE_UNREACHABLE`），不会假装已发送；请先安装并重启/热挂桥插件。
 
 ### Codex 发送
 
@@ -117,7 +117,7 @@ src/
   monitor.js        纯 Node 扫描/解析层（可单测，不依赖浏览器/服务）
   codex.js          Codex rollout 扫描与纯文字提取
   history.js        DSH / Codex 历史对话读取（只输出用户与助手文字）
-  send.js           发送适配（DSH 本地桥 / headless 兜底 / Codex resume）
+  send.js           发送适配（DSH 本地桥 / Codex resume）
   devices.js        设备配对、一次性码、角色权限与撤销
   receipts.js       发送回执与幂等
   completions.js    结束事件游标流
@@ -154,7 +154,7 @@ python scripts/make-icons.py   # 重新生成图标（需要 Pillow）
 
 - 仅按 Windows 验证（目录选择框、开机启动用到了 PowerShell/启动文件夹）；其它平台未做适配。
 - **Codex 监视依赖 rollout JSONL 日志**（`$CODEX_HOME/sessions` / `archived_sessions`）。若本机 Codex 版本/配置只写其他存储（例如 SQLite history）或日志文件尚未落盘，监视器会把它当作无会话而不是猜状态；此时需确认 Codex 的 session rollout 落盘正常。
-    - **DSH 发送桥需要安装并重启 DSH 才生效**；不装时只能走 headless 兜底，目标会话被 Web 占用时会失败。
+- **DSH 发送桥需要安装并生效**（重启 DSH 或按 profile patch 热挂）；桥未运行时发送会明确失败，不再返回假成功。
     - **模型切换需要电脑端安装并重启最新版 DSH 本地桥插件**（`bridge/dsh-plugin` 新增 `/models` 与 `/select-model`）；未安装时仍可查看当前模型但无法切换。
 - 公开构建的 Android App 不再内置任何地址或令牌（构建脚本忽略本机 `local.defaults.properties`），首次启动必须配对；一次性配对码是 6 位数字（未实现二维码扫描）。设备凭据目前保存在应用私有 SharedPreferences 中，未接入 Android Keystore / HTTPS。
 - 桌面端与手机端仍使用轮询 + 全量重建列表（未改成 RecyclerView / 虚拟列表）；桌面端大分组与搜索已分页，历史读取已移到工作线程。

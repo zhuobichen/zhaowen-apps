@@ -12,7 +12,7 @@ dsh plugin --profile web add "<app>\bridge\dsh-plugin"
 
 然后重启 DSH（桌面快捷方式 `DSH` 的启动器支持 `-Restart`，或关闭 DSH 终端窗口后重新打开）。插件启动后会在 `$DSH_HOME\monitor-bridge.json` 写入本机端口和访问令牌，监视器 App 会自动读取。
 
-> 不装这个插件也能用：监视器会退回到 `dsh --profile headless --session-id <id>` 续接同一会话，但该会话若正在 Web 中运行会因写锁冲突被拒绝，且不会进入正在运行的 Web 会话的实时队列。装了插件后建议保留。
+> **必须安装**：早期版本会退回到 `dsh --profile headless --session-id <id>`，但该会话正在 Web 中运行时会被写锁挡住，且外层误判为 accepted。现在监视器不再使用 headless 兜底；桥未运行时发送会明确失败（`BRIDGE_UNAVAILABLE` / `BRIDGE_UNREACHABLE`）。
 
 ## 限制
 

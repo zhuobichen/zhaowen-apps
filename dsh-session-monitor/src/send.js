@@ -261,12 +261,21 @@ export function createSender({ appDataDir, dshHome, codexHome, env = process.env
       if (source === 'dsh') {
         pending.set(key, { sentinel: true })
         try {
+          // DSH 的会话写锁不允许外部 headless 进程安全续接正在运行的 Web 会话。
+          // 不再返回“假成功”：桥未安装/未运行时明确失败，由调用方决定是否稍后重试。
           const bridged = await sendDshViaBridge({ appDataDir, dshHome, env, sessionId, text: checked.text, requestId })
-          if (bridged.ok || (bridged.code !== 'BRIDGE_UNAVAILABLE' && bridged.code !== 'BRIDGE_UNREACHABLE')) return bridged
+          if (bridged.ok) return bridged
+          if (bridged.code === 'BRIDGE_UNAVAILABLE' || bridged.code === 'BRIDGE_UNREACHABLE') {
+            return {
+              ok: false,
+              code: bridged.code,
+              error: 'DSH 本地发送桥未运行（请在电脑端安装 bridge/dsh-plugin 并重启 DSH）',
+            }
+          }
+          return bridged
         } finally {
           pending.delete(key)
         }
-        return sendDshHeadless({ env, dshHome, sessionId, text: checked.text, graceMs, pending, spawnImpl })
       }
       return sendCodexResume({ env, codexHome, cwd, sessionId, text: checked.text, graceMs, pending, spawnImpl })
     },

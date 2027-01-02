@@ -7,6 +7,7 @@ import zlib from 'node:zlib'
 import http from 'node:http'
 import { resolveSessionFile } from '../src/history.js'
 import { createBridgeHandler } from '../bridge/dsh-plugin/index.js'
+import { createSender } from '../src/send.js'
 
 function frame(obj) {
   return zlib.zstdCompressSync(Buffer.from(JSON.stringify(obj) + '\n'))
@@ -84,5 +85,17 @@ test('DSH 桥新增模型目录与会话模型切换接口（Bearer 鉴权、参
     assert.deepEqual(selected, { sessionId: 'session-model1234', provider: 'ds', model: 'm1', reasoningEffort: 'high' })
   } finally {
     server.close()
+  }
+})
+
+test('DSH 桥未运行时发送明确失败，不再走 headless 假成功', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsm-nobridge-'))
+  try {
+    const sender = createSender({ appDataDir: root, dshHome: root, env: {} })
+    const result = await sender.send({ source: 'dsh', sessionId: 'session-abc123', text: 'hello' })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'BRIDGE_UNAVAILABLE')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })
