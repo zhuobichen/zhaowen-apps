@@ -67,6 +67,8 @@ try {
   /* ignore */
 }
 let detail = null
+let listSignature = ''
+const collapsedWorkspaces = new Set()
 let detailHistoryTimer = null
 let detailTickTimer = null
 let detailSignature = ''
@@ -384,7 +386,7 @@ function buildRunningRow(item) {
   return row
 }
 
-function buildSessionRow(item) {
+function buildSessionRow(item, hideWorkspace = false) {
   const row = el('div', 'row done-row clickable')
   const status = item.status || 'idle'
   const chipInfo = REASON_CHIP[item.reason]
@@ -402,24 +404,26 @@ function buildSessionRow(item) {
   title.title = item.title || ''
   body.appendChild(title)
   const meta = el('div', 'row-meta')
-  if (item.workspace) {
+  if (!hideWorkspace && item.workspace) {
     const ws = el('span', 'workspace', item.workspace)
     ws.title = item.workspace
     meta.appendChild(ws)
   }
+  const sep = () => {
+    if (meta.childNodes.length > 0) meta.appendChild(el('span', 'sep', '·'))
+  }
   if (status === 'completed' && item.endedAt) {
-    meta.appendChild(el('span', 'sep', '·'))
-    const relative = el('div', 'inline-mono mono')
+    sep()
+    const relative = el('span', 'inline-mono mono')
     relative.dataset.endedAt = String(item.endedAt)
-    relative.style.display = 'inline'
     meta.appendChild(relative)
     if (item.durationMs !== null && item.durationMs !== undefined) {
-      meta.appendChild(el('span', 'sep', '·'))
+      sep()
       meta.appendChild(el('span', '', `用时 ${formatDuration(item.durationMs)}`))
     }
     if (chipInfo) meta.appendChild(el('span', `chip ${chipInfo.cls}`, chipInfo.text))
   } else if (item.lastActivityAt) {
-    meta.appendChild(el('span', 'sep', '·'))
+    sep()
     const relative = el('span', 'mono')
     relative.dataset.activity = String(item.lastActivityAt)
     meta.appendChild(relative)
@@ -496,10 +500,19 @@ function renderSnapshot(next) {
   }
 
   const list = sessionsFor(activeSource)
-  const running = list.filter((s) => s.status === 'running').sort((a, b) => (a.runningSince || 0) - (b.runningSince || 0))
+  // 最新的对话排前面
+  const running = list.filter((s) => s.status === 'running').sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
   const others = list.filter((s) => s.status !== 'running').sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
   $('running-count').textContent = String(running.length)
   $('done-count').textContent = String(others.length)
+
+  const sig = `${activeSource}|${collapsedWorkspaces.size}|` + list.map((s) => `${s.source}:${s.sessionId}:${s.status}:${s.lastActivityAt}:${s.endedAt || 0}:${s.reason || ''}:${s.title}:${s.workspace}:${s.childrenCount || 0}:${s.runningChildren || 0}:${s.runningSince || 0}`).join('\n')
+  if (sig === listSignature) {
+    handleCompletions(next.completed || [])
+    tick()
+    return
+  }
+  listSignature = sig
 
   const runningList = $('running-list')
   runningList.replaceChildren()
@@ -518,7 +531,38 @@ function renderSnapshot(next) {
       doneList.appendChild(emptyState(['暂无其它会话。']))
     }
   } else {
-    for (const item of others.slice(0, 200)) doneList.appendChild(buildSessionRow(item))
+    // 按工作区分组（组内按最新活动倒序，工作区按组内最新时间倒序）
+    const groups = new Map()
+    for (const item of others) {
+      const ws = item.workspace || '未分组'
+      if (!groups.has(ws)) groups.set(ws, [])
+      groups.get(ws).push(item)
+    }
+    const ordered = [...groups.entries()]
+      .map(([ws, items]) => {
+        items.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0))
+        return { ws, items, newest: items.length ? (items[0].lastActivityAt || 0) : 0 }
+      })
+      .sort((a, b) => b.newest - a.newest)
+    for (const group of ordered) {
+      const key = `${activeSource}:${group.ws}`
+      const collapsed = collapsedWorkspaces.has(key)
+      const head = el('div', 'ws-head')
+      head.appendChild(el('span', 'ws-caret', collapsed ? '▸' : '▾'))
+      head.appendChild(el('span', 'ws-name', group.ws))
+      head.appendChild(el('span', 'ws-count', String(group.items.length)))
+      head.addEventListener('click', () => {
+        if (collapsedWorkspaces.has(key)) collapsedWorkspaces.delete(key)
+        else collapsedWorkspaces.add(key)
+        listSignature = ''
+        if (snapshot) renderSnapshot(snapshot)
+      })
+      doneList.appendChild(head)
+      if (collapsed) continue
+      const body = el('div', 'ws-body')
+      for (const item of group.items.slice(0, 200)) body.appendChild(buildSessionRow(item, true))
+      doneList.appendChild(body)
+    }
   }
 
   handleCompletions(next.completed || [])

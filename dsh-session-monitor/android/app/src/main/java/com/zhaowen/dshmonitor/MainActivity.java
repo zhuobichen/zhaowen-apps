@@ -33,13 +33,18 @@ import org.json.JSONObject;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 public class MainActivity extends AppCompatActivity {
     private Prefs prefs;
     private TextView pill, banner, countRunning, countDone, footInfo, tabDsh, tabCodex;
     private LinearLayout listRunning, listDone;
     private String activeSource = "dsh";
+    private final Set<String> collapsedGroups = new HashSet<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<Runnable> tickers = new ArrayList<>();
     private String renderedSignature = "";
@@ -251,7 +256,8 @@ public class MainActivity extends AppCompatActivity {
                 if ("running".equals(o.optString("status", "idle"))) runningItems.add(o);
                 else otherItems.add(o);
             }
-            Collections.sort(runningItems, (a, b) -> Long.compare(a.optLong("runningSince", 0), b.optLong("runningSince", 0)));
+            // 最新的对话排前面
+            Collections.sort(runningItems, (a, b) -> Long.compare(b.optLong("lastActivityAt", 0), a.optLong("lastActivityAt", 0)));
             Collections.sort(otherItems, (a, b) -> Long.compare(b.optLong("lastActivityAt", 0), a.optLong("lastActivityAt", 0)));
             int rc = runningItems.size();
             int dc = otherItems.size();
@@ -268,8 +274,37 @@ public class MainActivity extends AppCompatActivity {
                         ? "还没有检测到 Codex 会话。\nCodex 产生会话后（~/.codex/sessions）会自动出现在这里。"
                         : "暂无其它会话。"));
             } else {
-                int limit = Math.min(dc, 150);
-                for (int i = 0; i < limit; i++) addSessionRow(otherItems.get(i));
+                // 按工作区分组：组内按最新活动倒序，工作区按组内最新时间倒序
+                Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
+                for (JSONObject o : otherItems) {
+                    String ws = o.optString("workspace", "");
+                    if (ws.isEmpty()) ws = "未分组";
+                    List<JSONObject> bucket = groups.get(ws);
+                    if (bucket == null) {
+                        bucket = new ArrayList<>();
+                        groups.put(ws, bucket);
+                    }
+                    bucket.add(o);
+                }
+                List<Map.Entry<String, List<JSONObject>>> entries = new ArrayList<>(groups.entrySet());
+                for (Map.Entry<String, List<JSONObject>> entry : entries) {
+                    Collections.sort(entry.getValue(), (a, b) -> Long.compare(b.optLong("lastActivityAt", 0), a.optLong("lastActivityAt", 0)));
+                }
+                Collections.sort(entries, (a, b) -> {
+                    long ma = a.getValue().isEmpty() ? 0 : a.getValue().get(0).optLong("lastActivityAt", 0);
+                    long mb = b.getValue().isEmpty() ? 0 : b.getValue().get(0).optLong("lastActivityAt", 0);
+                    return Long.compare(mb, ma);
+                });
+                for (Map.Entry<String, List<JSONObject>> entry : entries) {
+                    String ws = entry.getKey();
+                    List<JSONObject> items = entry.getValue();
+                    String key = activeSource + ":" + ws;
+                    boolean collapsed = collapsedGroups.contains(key);
+                    addWorkspaceHeader(ws, items.size(), key, collapsed);
+                    if (collapsed) continue;
+                    int limit = Math.min(items.size(), 200);
+                    for (int i = 0; i < limit; i++) addSessionRow(items.get(i), true);
+                }
             }
         } catch (Exception e) {
             listRunning.addView(emptyText("数据解析失败，等待下一次同步…"));
@@ -333,8 +368,26 @@ public class MainActivity extends AppCompatActivity {
         listRunning.addView(row);
     }
 
+    private void addWorkspaceHeader(String workspace, int count, String key, boolean collapsed) {
+        TextView header = new TextView(this);
+        header.setText((collapsed ? "▸  " : "▾  ") + workspace + "   ·   " + count);
+        header.setTextSize(12.5f);
+        header.setTypeface(Typeface.DEFAULT_BOLD);
+        header.setTextColor(getColor(R.color.ink2));
+        header.setPadding(dp(14), dp(11), dp(14), dp(6));
+        header.setBackgroundColor(0x0F231D15);
+        header.setClickable(true);
+        header.setOnClickListener(v -> {
+            if (collapsedGroups.contains(key)) collapsedGroups.remove(key);
+            else collapsedGroups.add(key);
+            renderedSignature = "";
+            renderSnapshot(true);
+        });
+        listDone.addView(header);
+    }
+
     /** 全部未归档会话里的非运行中项：最近完成 / 空闲 */
-    private void addSessionRow(JSONObject o) {
+    private void addSessionRow(JSONObject o, boolean hideWorkspace) {
         View row = LayoutInflater.from(this).inflate(R.layout.item_session, listDone, false);
         TextView glyph = row.findViewById(R.id.glyph);
         TextView title = row.findViewById(R.id.title);
@@ -375,17 +428,22 @@ public class MainActivity extends AppCompatActivity {
         Runnable ticker = () -> {
             long now = System.currentTimeMillis();
             StringBuilder sb = new StringBuilder();
-            sb.append(DshApi.sourceLabel(source));
-            if (!workspace.isEmpty()) sb.append(" · ").append(workspace);
+            if (!hideWorkspace) {
+                sb.append(DshApi.sourceLabel(source));
+                if (!workspace.isEmpty()) sb.append(" · ").append(workspace);
+            }
             if ("completed".equals(finalStatus) && endedAt > 0) {
-                sb.append(" · ").append(DshApi.formatRelative(endedAt, now)).append("完成");
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(DshApi.formatRelative(endedAt, now)).append("完成");
                 if (hasDuration) sb.append(" · 用时 ").append(DshApi.formatDuration(duration));
                 if (!"completed".equals(reason) && !reason.isEmpty()) sb.append(" · ").append(kindLabel);
             } else if (lastActivity > 0) {
-                sb.append(" · 最后活动 ").append(DshApi.formatRelative(lastActivity, now));
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append("最后活动 ").append(DshApi.formatRelative(lastActivity, now));
             }
             if (children > 0) {
-                sb.append(" · 含 ").append(children).append(" 个子代理");
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append("含 ").append(children).append(" 个子代理");
                 if (runningChildren > 0) sb.append("（").append(runningChildren).append(" 个运行中）");
             }
             meta.setText(sb.toString());
