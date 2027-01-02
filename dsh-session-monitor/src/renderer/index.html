@@ -22,42 +22,71 @@
       </div>
     </header>
 
-    <main id="main">
-      <div id="banner" class="banner" hidden>
-        <div class="banner-title" id="banner-title">还没有找到 DSH 会话目录</div>
-        <div class="banner-text" id="banner-text">请选择 DSH 数据目录（DSH_HOME，或它下面的 sessions 目录）。</div>
-        <button id="btn-banner-choose" class="btn">选择 DSH 数据目录</button>
+    <div id="homeView" class="view">
+      <div class="source-tabs" role="tablist" aria-label="会话来源">
+        <button id="tab-dsh" class="source-tab active" role="tab" aria-selected="true">DSH <span class="tab-count" id="tab-dsh-count">0</span></button>
+        <button id="tab-codex" class="source-tab" role="tab" aria-selected="false">Codex <span class="tab-count" id="tab-codex-count">0</span></button>
       </div>
 
-      <section class="panel" aria-labelledby="h-running">
-        <div class="panel-head">
-          <h2 id="h-running">运行中</h2>
-          <span class="count" id="running-count">0</span>
+      <main id="main">
+        <div id="banner" class="banner" hidden>
+          <div class="banner-title" id="banner-title">还没有找到 DSH 会话目录</div>
+          <div class="banner-text" id="banner-text">请选择 DSH 数据目录（DSH_HOME，或它下面的 sessions 目录）。</div>
+          <button id="btn-banner-choose" class="btn">选择 DSH 数据目录</button>
         </div>
-        <div id="running-list" class="list">
-          <div class="empty"><span class="empty-mark">◦</span><div>正在读取会话…</div></div>
-        </div>
-      </section>
 
-      <section class="panel" aria-labelledby="h-done">
-        <div class="panel-head">
-          <h2 id="h-done">最近完成</h2>
-          <span class="count" id="done-count">0</span>
-        </div>
-        <div id="done-list" class="list"></div>
-      </section>
-    </main>
+        <section class="panel" aria-labelledby="h-running">
+          <div class="panel-head">
+            <h2 id="h-running">运行中</h2>
+            <span class="count" id="running-count">0</span>
+          </div>
+          <div id="running-list" class="list">
+            <div class="empty"><span class="empty-mark">◦</span><div>正在读取会话…</div></div>
+          </div>
+        </section>
 
-    <footer class="footer">
-      <span class="footer-dot" aria-hidden="true"></span>
-      <span id="root-line" class="root-line" title="">正在定位会话目录…</span>
-      <button id="btn-settings" class="icon-btn" title="设置" aria-label="设置" aria-expanded="false">
-        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-          <path d="M8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z" fill="none" stroke="currentColor" stroke-width="1.3" />
-          <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-        </svg>
-      </button>
-    </footer>
+        <section class="panel" aria-labelledby="h-done">
+          <div class="panel-head">
+            <h2 id="h-done">全部会话</h2>
+            <span class="count" id="done-count">0</span>
+          </div>
+          <div id="done-list" class="list"></div>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span class="footer-dot" aria-hidden="true"></span>
+        <span id="root-line" class="root-line" title="">正在定位会话目录…</span>
+        <button id="btn-settings" class="icon-btn" title="设置" aria-label="设置" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+            <path d="M8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z" fill="none" stroke="currentColor" stroke-width="1.3" />
+            <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+        </button>
+      </footer>
+    </div>
+
+    <div id="detailView" class="view" hidden>
+      <div class="detail-head">
+        <button id="btn-detail-back" class="icon-btn detail-back" title="返回列表" aria-label="返回列表">‹</button>
+        <div class="detail-title-wrap">
+          <div id="detail-title" class="detail-title">—</div>
+          <div id="detail-subtitle" class="detail-subtitle">—</div>
+        </div>
+      </div>
+      <div id="detail-progress" class="progress-box" hidden>
+        <div id="detail-progress-label" class="progress-label"></div>
+        <div id="detail-progress-meta" class="progress-meta"></div>
+      </div>
+      <div id="detail-banner" class="banner detail-banner" hidden></div>
+      <main id="detail-scroll" class="detail-scroll">
+        <div id="detail-messages" class="detail-messages"></div>
+      </main>
+      <div class="composer">
+        <textarea id="detail-input" class="composer-input" rows="1" placeholder="发消息给这个会话…"></textarea>
+        <button id="detail-send" class="btn send-btn">发送</button>
+      </div>
+    </div>
 
     <section id="settings" class="settings" hidden aria-label="设置">
       <div class="settings-head">
@@ -99,7 +128,7 @@
           <span class="slider"></span>
         </label>
       </div>
-      <div class="about-line">每 1.5 秒读取本地会话日志 · 状态只读 · 不联网 · <span id="app-version"></span></div>
+      <div class="about-line">每 1.5 秒读取本地会话日志 · 状态只读 · 可向会话发消息 · 不联网 · <span id="app-version"></span></div>
     </section>
   </div>
   <script src="/app.js" type="module"></script>

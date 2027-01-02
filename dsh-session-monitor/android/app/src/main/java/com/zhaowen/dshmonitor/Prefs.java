@@ -93,6 +93,14 @@ public class Prefs {
         sp.edit().putStringSet("seenCompletions", new HashSet<>(seen)).apply();
     }
 
+    public String sourceTab() {
+        return sp.getString("sourceTab", "dsh");
+    }
+
+    public void setSourceTab(String source) {
+        sp.edit().putString("sourceTab", "codex".equals(source) ? "codex" : "dsh").apply();
+    }
+
     public boolean baselineReady() {
         return sp.getBoolean("baselineReady", false);
     }

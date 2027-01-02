@@ -37,8 +37,9 @@ import java.util.List;
 
 public class MainActivity extends AppCompatActivity {
     private Prefs prefs;
-    private TextView pill, banner, countRunning, countDone, footInfo;
+    private TextView pill, banner, countRunning, countDone, footInfo, tabDsh, tabCodex;
     private LinearLayout listRunning, listDone;
+    private String activeSource = "dsh";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<Runnable> tickers = new ArrayList<>();
     private String renderedSignature = "";
@@ -64,6 +65,11 @@ public class MainActivity extends AppCompatActivity {
         listRunning = findViewById(R.id.listRunning);
         listDone = findViewById(R.id.listDone);
         footInfo = findViewById(R.id.footInfo);
+        tabDsh = findViewById(R.id.tabDsh);
+        tabCodex = findViewById(R.id.tabCodex);
+        activeSource = prefs.sourceTab();
+        tabDsh.setOnClickListener(v -> switchSource("dsh"));
+        tabCodex.setOnClickListener(v -> switchSource("codex"));
         findViewById(R.id.btnSettings).setOnClickListener(v -> showSettings());
         requestNotificationPermission();
         ensureService();
@@ -81,6 +87,19 @@ public class MainActivity extends AppCompatActivity {
     @Override protected void onDestroy() {
         handler.removeCallbacks(tick);
         super.onDestroy();
+    }
+
+    private void switchSource(String source) {
+        if (source == null || source.equals(activeSource)) return;
+        activeSource = "codex".equals(source) ? "codex" : "dsh";
+        prefs.setSourceTab(activeSource);
+        renderedSignature = "";
+        refreshHeader();
+        renderSnapshot(true);
+    }
+
+    private boolean isSource(String source) {
+        return "codex".equals(source) ? "codex".equals(activeSource) : !"codex".equals(activeSource);
     }
 
     private void requestNotificationPermission() {
@@ -117,13 +136,40 @@ public class MainActivity extends AppCompatActivity {
         long now = System.currentTimeMillis();
         String snapshot = prefs.lastSnapshot();
         int runningCount = 0;
+        int dshTotal = 0;
+        int codexTotal = 0;
         try {
             if (!snapshot.isEmpty()) {
                 JSONObject root = new JSONObject(snapshot);
-                JSONArray run = root.optJSONArray("running");
-                if (run != null) runningCount = run.length();
+                JSONArray all = root.optJSONArray("sessions");
+                if (all != null) {
+                    for (int i = 0; i < all.length(); i++) {
+                        JSONObject o = all.getJSONObject(i);
+                        String src = o.optString("source", "dsh");
+                        if ("codex".equals(src)) codexTotal++;
+                        else dshTotal++;
+                        if (isSource(src) && "running".equals(o.optString("status", "idle"))) runningCount++;
+                    }
+                } else {
+                    JSONArray run = root.optJSONArray("running");
+                    if (run != null) {
+                        for (int i = 0; i < run.length(); i++) {
+                            JSONObject o = run.getJSONObject(i);
+                            String src = o.optString("source", "dsh");
+                            if ("codex".equals(src)) codexTotal++;
+                            else dshTotal++;
+                            if (isSource(src)) runningCount++;
+                        }
+                    }
+                }
             }
         } catch (Exception ignored) { }
+        tabDsh.setText(activeSource.equals("dsh") ? "DSH · " + dshTotal : "DSH · " + dshTotal);
+        tabCodex.setText("Codex · " + codexTotal);
+        tabDsh.setBackgroundResource(activeSource.equals("dsh") ? R.drawable.bg_pill_active : R.drawable.bg_pill_idle);
+        tabCodex.setBackgroundResource(activeSource.equals("codex") ? R.drawable.bg_pill_active : R.drawable.bg_pill_idle);
+        tabDsh.setTextColor(getColor(activeSource.equals("dsh") ? R.color.accentInk : R.color.ink2));
+        tabCodex.setTextColor(getColor(activeSource.equals("codex") ? R.color.accentInk : R.color.ink2));
 
         boolean connected = isConnectedNow();
         String error = prefs.lastError();
@@ -149,8 +195,8 @@ public class MainActivity extends AppCompatActivity {
         }
         String server = prefs.activeServer();
         footInfo.setText(connected && !server.isEmpty()
-                ? "每 4 秒同步 · 只读 · 来自 " + hostOf(server)
-                : "每 4 秒同步 · 只读 · 不联网（只连你自己的电脑）");
+                ? "每 4 秒同步 · 可查看与发送 · 来自 " + hostOf(server)
+                : "每 4 秒同步 · 只连你自己的电脑");
         renderSnapshot(false);
     }
 
@@ -201,6 +247,7 @@ public class MainActivity extends AppCompatActivity {
             List<JSONObject> runningItems = new ArrayList<>();
             List<JSONObject> otherItems = new ArrayList<>();
             for (JSONObject o : all) {
+                if (!isSource(o.optString("source", "dsh"))) continue;
                 if ("running".equals(o.optString("status", "idle"))) runningItems.add(o);
                 else otherItems.add(o);
             }
@@ -217,7 +264,9 @@ public class MainActivity extends AppCompatActivity {
                 for (JSONObject o : runningItems) addRunningRow(o);
             }
             if (dc == 0) {
-                listDone.addView(emptyText("暂无其它会话。"));
+                listDone.addView(emptyText(activeSource.equals("codex")
+                        ? "还没有检测到 Codex 会话。\nCodex 产生会话后（~/.codex/sessions）会自动出现在这里。"
+                        : "暂无其它会话。"));
             } else {
                 int limit = Math.min(dc, 150);
                 for (int i = 0; i < limit; i++) addSessionRow(otherItems.get(i));
